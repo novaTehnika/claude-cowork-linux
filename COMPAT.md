@@ -99,6 +99,9 @@ To re-trigger the warning manually, delete
 
 ## See also
 
+- `docs/cowork-environment-connect.md` — post-mortem of the 1.18286.0
+  environment-connect breakage (device key, safe-fs, IPC guards, session
+  linkage) and a layer-by-layer playbook for the next asar bump.
 - README.md "Recovery" section for what to do if your install breaks
   after an update.
 - `install.sh --doctor` reports the installed-vs-tested version state
