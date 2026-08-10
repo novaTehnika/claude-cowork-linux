@@ -143,11 +143,20 @@ def patch_host_platform(filepath):
 #                                from '${...}' did not pass origin validation`)
 #
 # 38+ distinct minified validator names. Rather than disabling all checks, we
-# add a file:// origin exemption at each call site: the original FUNC(i) still
+# add a file:// origin exemption at each call site: the original FUNC(arg) still
 # validates non-file:// origins (e.g. would reject http://evil.com), so the
 # defense-in-depth layer is preserved for everything except our local renderer.
+#
+# The sender argument's minified name varies per build (it was `i` up to
+# ~1.6xxx; 1.18286.0 renamed it to `r`, e.g. `if(!vw(r))throw ...`). Capture the
+# argument name (group 2) instead of hard-coding it, so the exemption is spliced
+# in against the same variable the guard actually uses. A hard-coded `(i)` here
+# silently matched zero sites on 1.18286.0, leaving every file:// preload guard
+# active — which aborts the mainWindow preload before it can install the
+# contextBridge, so the renderer can't reach the main process (issue: Cowork
+# environment fails to connect).
 IPC_ORIGIN_GUARD_RE = re.compile(
-    r'if\(!(\w+)\(i\)\)(throw new Error\(`[^`]*did not pass origin validation`\))'
+    r'if\(!(\w+)\((\w+)\)\)(throw new Error\(`[^`]*did not pass origin validation`\))'
 )
 IPC_PATCH_MARKER = '/*cowork-ipc-patched*/'
 
@@ -162,10 +171,12 @@ def patch_ipc_origin_guards(filepath):
         print(f"  IPC origin guards: already patched")
         return True
 
-    # Replace if(!FUNC(i)) with if(!FUNC(i)&&!(i.senderFrame&&i.senderFrame.url&&i.senderFrame.url.startsWith("file://")))
+    # Replace if(!FUNC(arg)) with
+    #   if(!FUNC(arg)&&!(arg.senderFrame&&arg.senderFrame.url&&arg.senderFrame.url.startsWith("file://")))
     # This lets file:// through while keeping the validator for everything else.
+    # \1 = validator fn, \2 = sender arg var, \3 = the original throw.
     new_content, count = IPC_ORIGIN_GUARD_RE.subn(
-        r'if(!\1(i)&&!(i.senderFrame&&i.senderFrame.url&&i.senderFrame.url.startsWith("file://")))\2',
+        r'if(!\1(\2)&&!(\2.senderFrame&&\2.senderFrame.url&&\2.senderFrame.url.startsWith("file://")))\3',
         content
     )
     if count == 0:

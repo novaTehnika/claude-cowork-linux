@@ -24,6 +24,8 @@ const path = require('path');
 const fs = require('fs');
 const { createDirs } = require('../../../cowork/dirs.js');
 const { redactCredentials } = require('../../../cowork/credential_classifier.js');
+const deviceKeyStore = require('../../../cowork/device_key_store.js');
+const safeFs = require('../../../cowork/safe_fs.js');
 
 const LOG_PREFIX = '[claude-native-stub]';
 const DIRS = global.__coworkDirs || createDirs();
@@ -202,6 +204,20 @@ const nativeStub = {
   // Screen capture — deny by default (Linux has no TCC prompt)
   hasScreenCapturePermission: () => false,
   requestScreenCapturePermission: () => Promise.resolve(false),
+
+  // Device-identity key (DeviceRegistry). macOS uses the Secure Enclave; on
+  // Linux we back it with a persisted software P-256 key. Required for the
+  // Cowork remote-device registry / session bind, i.e. environment access.
+  hardwareKeyGetOrCreate: (label) => deviceKeyStore.hardwareKeyGetOrCreate(label),
+  hardwareKeySign: (label, data) => deviceKeyStore.hardwareKeySign(label, data),
+
+  // Safe-fs containment (CC-2885). The app refuses path-based opens and routes
+  // sandboxed file access through these openat(RESOLVE_BENEATH)-style methods.
+  openRootDir: (rootPath) => safeFs.openRootDir(rootPath),
+  openBeneath: (handle, segments, flags, mode) => safeFs.openBeneath(handle, segments, flags, mode),
+  mkdirBeneath: (handle, segments, mode) => safeFs.mkdirBeneath(handle, segments, mode),
+  unlinkBeneath: (handle, segments) => safeFs.unlinkBeneath(handle, segments),
+  renameBeneath: (handle, fromSegments, toSegments) => safeFs.renameBeneath(handle, fromSegments, toSegments),
 };
 
 // ============================================================

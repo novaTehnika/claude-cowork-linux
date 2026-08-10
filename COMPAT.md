@@ -5,13 +5,14 @@ to work with claude-cowork-linux. `install.sh` and the launcher grep the
 machine-readable lines below; the table further down is for humans.
 
 <!-- machine-readable; do not remove the next two lines -->
-<!-- LAST_TESTED_ASAR_VERSION=1.6259.1 -->
-<!-- LAST_TESTED_DATE=2026-05-14 -->
+<!-- LAST_TESTED_ASAR_VERSION=1.18286.0 -->
+<!-- LAST_TESTED_DATE=2026-08-09 -->
 
 ## Tested versions
 
 | Asar     | Status     | Date       | Notes                                                |
 |:---------|:-----------|:-----------|:-----------------------------------------------------|
+| 1.18286.0| [OK]       | 2026-08-09 | Cowork environment connect verified end-to-end (device serves `get_device_info`/file tools to a cloud session). Four things were needed: (1) `@ant/claude-native` device-key stubs (`hardwareKeyGetOrCreate`/`hardwareKeySign`, software P-256) — else DeviceRegistry can't resolve the remote-device row-PK and session bind fails; (2) safe-fs containment stubs (`openRootDir`/`openBeneath`/`mkdirBeneath`/`renameBeneath`/`unlinkBeneath`); (3) `enable-cowork.py` IPC origin-guard regex generalized — the guard's sender arg was renamed `i`→`r` (`if(!vw(r))throw`), so the hard-coded `(i)` matched 0/697 sites, leaving every `file://` preload guard active and aborting the mainWindow preload (renderer never gets its contextBridge → environment won't connect); (4) operational: after a fresh device identity, sign in again once (`session_stale_relogin`), and start a NEW Cowork session — a session that failed to link pre-fix caches that state and won't retry `signCreateSessionBind`. |
 | 1.6259.1 | [OK]       | 2026-05-14 | v5.1.0 baseline. Activity stubs and bridge rails verified via test suite. |
 | 1.6608.2 | [PARTIAL]  | 2026-05-07 | `/setup-cowork` reports "Unsupported platform: linux-x64" -- see issue #114. |
 | 1.6700.0 | [UNTESTED] | -          | Not yet exercised by any contributor.                |
