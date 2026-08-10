@@ -89,7 +89,12 @@ pkg_for_cmd() {
     local mgr="$1" cmd="$2"
     case "$mgr:$cmd" in
         apt:7z) echo "p7zip-full" ;;
-        pacman:7z|dnf:7z|nix:7z) echo "p7zip" ;;
+        pacman:7z|nix:7z) echo "p7zip" ;;
+        # RHEL/Fedora-family repos (incl. EPEL on AlmaLinux/RHEL 10) dropped
+        # p7zip; only "7zip" exists there, and it's the one with real DMG/HFS
+        # unpacking support. "7zip-standalone" (7za) is unrelated and can't
+        # read DMGs at all -- don't map to it here.
+        dnf:7z) echo "7zip" ;;
         zypper:7z) echo "7zip" ;;
         *:bwrap) echo "bubblewrap" ;;
         zypper:node) echo "nodejs-default" ;;
@@ -161,11 +166,15 @@ install_dependencies() {
     # claude-swift stub fetches claude.zst from the CDN and decompresses it into
     # the claude-code-vm root). Without them the SDK binary never lands and
     # cowork sessions fail to spawn -- see issue #132.
-    for cmd in git 7z node npm bwrap curl zstd; do
+    for cmd in git node npm bwrap curl zstd; do
         if ! command_exists "$cmd"; then
             missing+=("$cmd")
         fi
     done
+    # Check for 7z or 7za (both are the same tool; 7zip-standalone provides 7za)
+    if ! command_exists 7z && ! command_exists 7za; then
+        missing+=("7z")
+    fi
 
     # Only install packages for commands that are actually missing, and install
     # them one at a time on apt: a single conflicting package (e.g. distro npm
@@ -225,13 +234,19 @@ install_dependencies() {
     install_electron_runtime_libs
 
     # Verify
-    for cmd in git 7z node npm asar electron bwrap curl zstd; do
+    for cmd in git node npm asar electron bwrap curl zstd; do
         if command_exists "$cmd"; then
             log_success "Found: $cmd"
         else
             die "Missing: $cmd"
         fi
     done
+    # Verify 7z (accept either 7z or 7za)
+    if command_exists 7z || command_exists 7za; then
+        log_success "Found: 7z"
+    else
+        die "Missing: 7z"
+    fi
 
     local node_version
     node_version=$(node --version | sed 's/v//' | cut -d. -f1)
@@ -543,7 +558,8 @@ extract_archive() {
     log_info "Extracting archive..." >&2
     local extract_dir="$WORK_DIR/extract"
     local seven_z_exit=0
-    7z x -y -o"$extract_dir" "$archive_path" >/dev/null 2>&1 || seven_z_exit=$?
+    local seven_z_cmd=$(command_exists 7z && echo 7z || echo 7za)
+    $seven_z_cmd x -y -o"$extract_dir" "$archive_path" >/dev/null 2>&1 || seven_z_exit=$?
     # 7z exit 1 = warning, exit 2 = "Dangerous link path" (e.g. /Applications symlink
     # in DMG). Both are non-fatal on Linux — the symlink is macOS-specific.
     # See: https://github.com/johnzfitch/claude-cowork-linux/issues/35
@@ -552,6 +568,18 @@ extract_archive() {
     fi
     if [[ $seven_z_exit -eq 1 || $seven_z_exit -eq 2 ]]; then
         log_warn "7z exited with code $seven_z_exit (non-fatal; e.g. skipped macOS symlinks)"
+    fi
+
+    # A "non-fatal" exit code above doesn't guarantee anything landed: builds like
+    # 7zip-standalone (7za) have no DMG/HFS codec and silently extract 0 files
+    # instead of erroring. Catch that here rather than letting the Claude.app
+    # search below fail on a missing directory.
+    if [[ ! -d "$extract_dir" || -z "$(find "$extract_dir" -mindepth 1 -print -quit 2>/dev/null)" ]]; then
+        die "Extraction produced no files. Your '$seven_z_cmd' build likely lacks DMG (Apple Disk Image) support.
+  - Fedora/RHEL/AlmaLinux: install the full '7zip' package, not '7zip-standalone' (e.g. 'sudo dnf swap 7zip-standalone 7zip', or 'sudo dnf install 7zip' after removing any manual /usr/bin/7z symlink)
+  - Debian/Ubuntu: 'sudo apt-get install p7zip-full'
+  - Arch: 'sudo pacman -S p7zip'
+See README.md's compatibility table for distro-specific notes."
     fi
 
     # Find Claude.app and app.asar
@@ -1074,7 +1102,7 @@ doctor() {
     }
 
     # --- Required binaries ---
-    for cmd in git 7z node npm electron asar bwrap curl zstd; do
+    for cmd in git node npm electron asar bwrap curl zstd; do
         if command_exists "$cmd"; then
             log_success "$cmd: $(command -v "$cmd")"
             ok=$((ok + 1))
@@ -1083,6 +1111,17 @@ doctor() {
             fail=$((fail + 1))
         fi
     done
+    # Check for 7z (accept either 7z or 7za)
+    if command_exists 7z; then
+        log_success "7z: $(command -v 7z)"
+        ok=$((ok + 1))
+    elif command_exists 7za; then
+        log_success "7z: $(command -v 7za) (7zip-standalone)"
+        ok=$((ok + 1))
+    else
+        log_error "7z: NOT FOUND"
+        fail=$((fail + 1))
+    fi
 
     # --- Node.js version ---
     if command_exists node; then
