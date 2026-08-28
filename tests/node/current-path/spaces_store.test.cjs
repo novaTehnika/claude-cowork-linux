@@ -29,8 +29,14 @@ function setup(t) {
   const tempHome = path.join(tempRoot, 'home');
   fs.mkdirSync(tempHome, { recursive: true });
   global.__coworkPasswdHomedir = tempHome;
+  const localAgentRoot = path.join(tempHome, '.config', 'Claude', 'local-agent-mode-sessions');
+  // discoverSpacesPath() walks <localAgentRoot>/<account>/<org>/spaces.json —
+  // needs at least one account/org dir to exist for writeSpaces() to resolve
+  // a path, which createSpace/updateSpace/etc. (but not createSpaceFolder,
+  // which never touches spaces.json) depend on.
+  fs.mkdirSync(path.join(localAgentRoot, 'acct', 'org'), { recursive: true });
   const store = createSpacesStore({
-    localAgentRoot: path.join(tempHome, '.config', 'Claude', 'local-agent-mode-sessions'),
+    localAgentRoot,
     isPathAllowed: () => true, // defer to the store's own home/realpath checks
     trace: () => {},
   });
@@ -119,4 +125,109 @@ test('createSpaceFolder rejects a symlinked ancestor that escapes home (no mkdir
   const result = store.createSpaceFolder(null, evil, 'pwned');
   assert.equal(result, null, 'symlinked-ancestor escape must be rejected');
   assert.ok(!fs.existsSync(path.join(escapeTarget, 'pwned')), 'nothing may be created at the escape target');
+});
+
+// Regression coverage: onSpaceEvent was a no-op stub, so the renderer's
+// project list — which refreshes on the 'space_event' push channel instead
+// of polling — never learned about a newly created/updated/deleted space
+// until the next full app restart. These verify the store actually emits.
+
+test('createSpace/updateSpace/deleteSpace emit space_event with the right type', (t) => {
+  const { store } = setup(t);
+  const events = [];
+  store.on('space_event', (e) => events.push(e));
+
+  const created = store.createSpace(null, { name: 'Demo' });
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, 'created');
+  assert.equal(events[0].space.id, created.id);
+
+  const updated = store.updateSpace(null, created.id, { name: 'Renamed' });
+  assert.equal(events.length, 2);
+  assert.equal(events[1].type, 'updated');
+  assert.equal(events[1].space.name, 'Renamed');
+
+  store.deleteSpace(null, created.id);
+  assert.equal(events.length, 3);
+  assert.equal(events[2].type, 'deleted');
+  assert.equal(events[2].space.id, updated.id);
+});
+
+test('addFolderToSpace emits space_event("updated") on success, nothing on rejection', (t) => {
+  const { tempHome, store } = setup(t);
+  const events = [];
+  store.on('space_event', (e) => events.push(e));
+
+  const space = store.createSpace(null, { name: 'Demo' });
+  events.length = 0;
+
+  fs.mkdirSync(path.join(tempHome, 'Projects'), { recursive: true });
+  const folder = store.addFolderToSpace(null, space.id, path.join(tempHome, 'Projects'));
+  assert.ok(folder, 'addFolderToSpace should succeed for a folder under home');
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, 'updated');
+
+  events.length = 0;
+  const rejected = store.addFolderToSpace(null, space.id, '/etc');
+  assert.equal(rejected, null, 'folder outside allowed roots must be rejected');
+  assert.equal(events.length, 0, 'a rejected addFolderToSpace must not emit an event');
+});
+
+test('off() stops further space_event delivery', (t) => {
+  const { store } = setup(t);
+  const events = [];
+  const listener = (e) => events.push(e);
+  store.on('space_event', listener);
+  store.createSpace(null, { name: 'A' });
+  assert.equal(events.length, 1);
+  store.off('space_event', listener);
+  store.createSpace(null, { name: 'B' });
+  assert.equal(events.length, 1, 'no more events should arrive after off()');
+});
+
+// Regression coverage: addFolderToSpace previously only accepted paths under
+// $HOME, so a folder on a separate mounted drive (e.g. an rclone Google Drive
+// mount) silently failed to attach — the space was created but ended up with
+// no folders, and nothing surfaced the rejection to the user.
+
+test('addFolderToSpace accepts a path under an opted-in extraAllowedRoots entry', (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.homedir(), '.cowork-spaces-test-'));
+  t.after(() => {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+    delete global.__coworkPasswdHomedir;
+  });
+  const tempHome = path.join(tempRoot, 'home');
+  fs.mkdirSync(tempHome, { recursive: true });
+  global.__coworkPasswdHomedir = tempHome;
+  const localAgentRoot = path.join(tempHome, '.config', 'Claude', 'local-agent-mode-sessions');
+  fs.mkdirSync(path.join(localAgentRoot, 'acct', 'org'), { recursive: true });
+
+  // Simulates a second mounted disk: a real directory that is a sibling of
+  // home, not nested under it, and not under /tmp.
+  const extraRoot = path.join(tempRoot, 'mnt-extra');
+  fs.mkdirSync(extraRoot, { recursive: true });
+  const projectDir = path.join(extraRoot, 'GoogleDrive', 'Project');
+  fs.mkdirSync(projectDir, { recursive: true });
+
+  const storeWithoutExtraRoot = createSpacesStore({
+    localAgentRoot,
+    isPathAllowed: () => true,
+    trace: () => {},
+  });
+  const space1 = storeWithoutExtraRoot.createSpace(null, { name: 'No extra root' });
+  assert.equal(
+    storeWithoutExtraRoot.addFolderToSpace(null, space1.id, projectDir), null,
+    'without extraAllowedRoots, a path outside home must still be rejected'
+  );
+
+  const storeWithExtraRoot = createSpacesStore({
+    localAgentRoot,
+    isPathAllowed: () => true,
+    extraAllowedRoots: [fs.realpathSync(extraRoot)],
+    trace: () => {},
+  });
+  const space2 = storeWithExtraRoot.createSpace(null, { name: 'With extra root' });
+  const result = storeWithExtraRoot.addFolderToSpace(null, space2.id, projectDir);
+  assert.ok(result, 'with extraAllowedRoots, a path under that root must be accepted');
+  assert.ok(result.folders.some(f => f.path === fs.realpathSync(projectDir)));
 });

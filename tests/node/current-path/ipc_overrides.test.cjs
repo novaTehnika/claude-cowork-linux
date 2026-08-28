@@ -538,3 +538,96 @@ test('setMenuBarEnabled returns null', async () => {
   const result = await handler(null, true);
   assert.equal(result, null);
 });
+
+// ================================================================
+// CLAUDE_COWORK_EXTRA_ALLOWED_ROOTS — regression coverage.
+//
+// Space-folder registration (and the general FileSystem preview/open
+// handlers) previously only allowed paths under $HOME, so a folder on a
+// separately mounted disk (e.g. an rclone Google Drive mount) silently
+// failed to register. This is opt-in and computed at module load time, so
+// each case spawns a fresh child process with the env var and a fake
+// passwd homedir set before requiring the module.
+// ================================================================
+
+const { spawnSync } = require('child_process');
+
+function runWithExtraRoots({ tempHome, extraRootsEnv, checkPath }) {
+  const script = `
+    global.__coworkPasswdHomedir = ${JSON.stringify(tempHome)};
+    const { isPathWithinAllowedRoots } = require(${JSON.stringify(path.join(__dirname, '..', '..', '..', 'stubs', 'cowork', 'ipc_overrides.js'))});
+    console.log(JSON.stringify({ allowed: isPathWithinAllowedRoots(${JSON.stringify(checkPath)}) }));
+  `;
+  const env = { ...process.env };
+  if (extraRootsEnv === undefined) {
+    delete env.CLAUDE_COWORK_EXTRA_ALLOWED_ROOTS;
+  } else {
+    env.CLAUDE_COWORK_EXTRA_ALLOWED_ROOTS = extraRootsEnv;
+  }
+  const child = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', env, timeout: 5000 });
+  assert.equal(child.status, 0, 'child process failed: ' + child.stderr);
+  return JSON.parse(child.stdout.trim().split('\n').pop());
+}
+
+test('CLAUDE_COWORK_EXTRA_ALLOWED_ROOTS: unset rejects a path outside home', (t) => {
+  const tempRoot = createTempDir(t);
+  const tempHome = path.join(tempRoot, 'home');
+  fs.mkdirSync(tempHome, { recursive: true });
+  const extraRoot = path.join(tempRoot, 'mnt-extra');
+  fs.mkdirSync(extraRoot, { recursive: true });
+
+  const { allowed } = runWithExtraRoots({
+    tempHome,
+    extraRootsEnv: undefined,
+    checkPath: path.join(extraRoot, 'file.txt'),
+  });
+  assert.equal(allowed, false);
+});
+
+test('CLAUDE_COWORK_EXTRA_ALLOWED_ROOTS: accepts a path under an opted-in root', (t) => {
+  const tempRoot = createTempDir(t);
+  const tempHome = path.join(tempRoot, 'home');
+  fs.mkdirSync(tempHome, { recursive: true });
+  const extraRoot = path.join(tempRoot, 'mnt-extra');
+  fs.mkdirSync(extraRoot, { recursive: true });
+  const filePath = path.join(extraRoot, 'file.txt');
+  fs.writeFileSync(filePath, 'x');
+
+  const { allowed } = runWithExtraRoots({
+    tempHome,
+    extraRootsEnv: extraRoot,
+    checkPath: filePath,
+  });
+  assert.equal(allowed, true);
+});
+
+test('CLAUDE_COWORK_EXTRA_ALLOWED_ROOTS: still rejects /tmp even if listed', (t) => {
+  const tempRoot = createTempDir(t);
+  const tempHome = path.join(tempRoot, 'home');
+  fs.mkdirSync(tempHome, { recursive: true });
+
+  const { allowed } = runWithExtraRoots({
+    tempHome,
+    extraRootsEnv: '/tmp',
+    checkPath: '/tmp/whatever.txt',
+  });
+  assert.equal(allowed, false);
+});
+
+test('CLAUDE_COWORK_EXTRA_ALLOWED_ROOTS: rejects a world-writable root', (t) => {
+  const tempRoot = createTempDir(t);
+  const tempHome = path.join(tempRoot, 'home');
+  fs.mkdirSync(tempHome, { recursive: true });
+  const extraRoot = path.join(tempRoot, 'mnt-extra-ww');
+  fs.mkdirSync(extraRoot, { recursive: true, mode: 0o777 });
+  fs.chmodSync(extraRoot, 0o777);
+  const filePath = path.join(extraRoot, 'file.txt');
+  fs.writeFileSync(filePath, 'x');
+
+  const { allowed } = runWithExtraRoots({
+    tempHome,
+    extraRootsEnv: extraRoot,
+    checkPath: filePath,
+  });
+  assert.equal(allowed, false);
+});

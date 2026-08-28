@@ -10,6 +10,7 @@
 const fs = require('fs');
 const path = require('path');
 const { randomUUID, randomBytes } = require('crypto');
+const { EventEmitter } = require('events');
 
 // Hard caps to prevent unbounded growth of spaces.json. Even with rate
 // limits a malicious renderer could grow the file to GB scale over time.
@@ -20,7 +21,17 @@ const MAX_PROJECTS_PER_SPACE = 500;
 const MAX_LINKS_PER_SPACE = 500;
 
 function createSpacesStore(options) {
-  const { localAgentRoot, isPathAllowed, trace = () => {} } = options || {};
+  const { localAgentRoot, isPathAllowed, extraAllowedRoots, trace = () => {} } = options || {};
+
+  // Real macOS space store is an EventEmitter that fires 'space_event' on
+  // every mutation; the renderer's project list subscribes to that push
+  // channel to refresh live instead of polling. ipc_overrides.js wires this
+  // up to CoworkSpaces_$_onSpaceEvent so new/updated/deleted spaces show up
+  // without an app restart.
+  const _emitter = new EventEmitter();
+  function emitSpaceEvent(type, space) {
+    _emitter.emit('space_event', { type, space });
+  }
 
   // Rate limiter for write operations. A compromised renderer can't exhaust
   // disk by spamming createSpace/updateSpace/etc.
@@ -54,7 +65,17 @@ function createSpacesStore(options) {
     if (normalized === '/tmp' || normalized.startsWith('/tmp/')) return false;
     // Homedir from /etc/passwd, not $HOME
     const home = global.__coworkPasswdHomedir || require('os').userInfo().homedir;
-    return normalized === home || normalized.startsWith(home + path.sep);
+    if (normalized === home || normalized.startsWith(home + path.sep)) return true;
+    // Opt-in extra roots (e.g. a permanently mounted second disk) beyond
+    // homedir — see CLAUDE_COWORK_EXTRA_ALLOWED_ROOTS in ipc_overrides.js.
+    if (Array.isArray(extraAllowedRoots)) {
+      for (const root of extraAllowedRoots) {
+        if (typeof root === 'string' && (normalized === root || normalized.startsWith(root + path.sep))) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   // Resolve a path through realpathSync, defeating symlinks.
@@ -303,6 +324,7 @@ function createSpacesStore(options) {
       return null;
     }
     trace('[spaces] Created space: ' + newSpace.id + ' (' + newSpace.name + ')');
+    emitSpaceEvent('created', newSpace);
     return newSpace;
   }
 
@@ -327,17 +349,20 @@ function createSpacesStore(options) {
     spaces[index] = updated;
     if (!writeSpaces(spaces)) return null;
     trace('[spaces] Updated space: ' + spaceId);
+    emitSpaceEvent('updated', updated);
     return updated;
   }
 
   function deleteSpace(_event, spaceId) {
     const spaces = readSpaces();
+    const deleted = spaces.find(s => s.id === spaceId);
     const filtered = spaces.filter(s => s.id !== spaceId);
     if (filtered.length === spaces.length) {
       return false;
     }
     if (!writeSpaces(filtered)) return false;
     trace('[spaces] Deleted space: ' + spaceId);
+    emitSpaceEvent('deleted', deleted);
     return true;
   }
 
@@ -366,6 +391,7 @@ function createSpacesStore(options) {
     }
     space.updatedAt = Date.now();
     if (!writeSpaces(spaces)) return null;
+    emitSpaceEvent('updated', space);
     return space;
   }
 
@@ -377,6 +403,7 @@ function createSpacesStore(options) {
     space.folders = space.folders.filter(f => f.path !== folderPath && f.path !== resolved);
     space.updatedAt = Date.now();
     if (!writeSpaces(spaces)) return null;
+    emitSpaceEvent('updated', space);
     return space;
   }
 
@@ -390,6 +417,7 @@ function createSpacesStore(options) {
     space.projects.push(sanitized);
     space.updatedAt = Date.now();
     if (!writeSpaces(spaces)) return null;
+    emitSpaceEvent('updated', space);
     return space;
   }
 
@@ -401,6 +429,7 @@ function createSpacesStore(options) {
     space.projects = space.projects.filter(p => (p && 'id' in p ? p.id : p) !== projectId);
     space.updatedAt = Date.now();
     if (!writeSpaces(spaces)) return null;
+    emitSpaceEvent('updated', space);
     return space;
   }
 
@@ -414,6 +443,7 @@ function createSpacesStore(options) {
     space.links.push(sanitized);
     space.updatedAt = Date.now();
     if (!writeSpaces(spaces)) return null;
+    emitSpaceEvent('updated', space);
     return space;
   }
 
@@ -424,6 +454,7 @@ function createSpacesStore(options) {
     space.links = space.links.filter(l => (l && 'id' in l ? l.id : l) !== linkId);
     space.updatedAt = Date.now();
     if (!writeSpaces(spaces)) return null;
+    emitSpaceEvent('updated', space);
     return space;
   }
 
@@ -606,6 +637,7 @@ function createSpacesStore(options) {
     space.autoDescription = sanitized;
     space.updatedAt = Date.now();
     if (!writeSpaces(spaces)) return null;
+    emitSpaceEvent('updated', space);
     return space;
   }
 
@@ -623,8 +655,12 @@ function createSpacesStore(options) {
     };
   }
 
-  // Event subscription — no-op, the renderer doesn't need real-time events on Linux
-  // since we don't have native filesystem watchers wired to spaces.
+  // IPC-shaped handler for the CoworkSpaces_$_onSpaceEvent contract. EIPC
+  // subscription channels don't carry a live callback over IPC — the actual
+  // main->renderer push is wired by ipc_overrides.js via on()/off() below,
+  // keyed off the invoking event's webContents. This exists so direct callers
+  // (tests, or any code invoking the IPC contract literally) get a well-shaped
+  // no-op instead of a crash.
   function onSpaceEvent(_event, _callback) {
     return { dispose: () => {} };
   }
@@ -651,6 +687,9 @@ function createSpacesStore(options) {
     setAutoDescription,
     summarizeSpace,
     onSpaceEvent,
+    // Real event emission — subscribe to get {type, space} on every mutation.
+    on: (...args) => _emitter.on(...args),
+    off: (...args) => _emitter.off(...args),
   };
 }
 

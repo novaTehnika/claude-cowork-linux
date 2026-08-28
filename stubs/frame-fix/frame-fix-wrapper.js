@@ -90,7 +90,7 @@ const { createDirs } = require('./cowork/dirs.js');
 const { createSessionOrchestrator } = require('./cowork/session_orchestrator.js');
 const { createSessionStore } = require('./cowork/session_store.js');
 const { createIpcTap } = require('./cowork/ipc_tap.js');
-const { createOverrideRegistry, matchOverride, extractEipcUuid, proactivelyRegisterOverrides, isProactiveChannel } = require('./cowork/ipc_overrides.js');
+const { createOverrideRegistry, matchOverride, extractEipcUuid, proactivelyRegisterOverrides, isProactiveChannel, createSpaceEventDispatchHandler } = require('./cowork/ipc_overrides.js');
 const { createAutoPermissionsCap } = require('./cowork/auto_permissions_cap.js');
 const { createBridgeCanary } = require('./cowork/bridge_canary.js');
 const { redactHomeDir } = require('./cowork/credential_classifier.js');
@@ -1643,7 +1643,14 @@ Module.prototype.require = function(id) {
             if (channel.includes('CoworkSpaces')) {
               console.log('[Cowork] OVERRIDE applied for: ' + channel.split('_$_').pop());
             }
-            return origIpcHandle(channel, overrideHandler);
+            // onSpaceEvent is a subscription channel, not request/response —
+            // bind the real push-dispatch handler to this exact channel
+            // string instead of the plain no-op registry entry, so spaces
+            // created/updated here reach the renderer live (no restart).
+            const effectiveHandler = channel.endsWith('CoworkSpaces_$_onSpaceEvent')
+              ? createSpaceEventDispatchHandler(channel)
+              : overrideHandler;
+            return origIpcHandle(channel, effectiveHandler);
           }
           return origIpcHandle(channel, asarAdapter.wrapHandler(channel, handler));
         };

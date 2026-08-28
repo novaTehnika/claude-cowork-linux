@@ -36,9 +36,54 @@ var _rawHomeDir = global.__coworkPasswdHomedir || require('os').userInfo().homed
 var _realHomeDir;
 try { _realHomeDir = fs.realpathSync(_rawHomeDir); } catch (_) { _realHomeDir = _rawHomeDir; }
 
-// Only the user's home directory is an allowed root. No /tmp, no
-// system dirs, no world-writable paths.
-var _allowedFsRoots = [_realHomeDir];
+// Opt-in extra roots beyond $HOME — e.g. a permanently mounted second disk
+// holding project folders (rclone/Google Drive mounts, other partitions).
+// We can't safely auto-discover which mounts the user trusts, so this is
+// off unless CLAUDE_COWORK_EXTRA_ALLOWED_ROOTS is set (':'-separated
+// absolute paths). Each entry still has to resolve to a real, non-tmp,
+// non-world-writable directory — same trust bar as homedir, just opt-in
+// rather than automatic, since Linux has no macOS-sandbox equivalent to
+// fall back on.
+function loadExtraAllowedRoots() {
+  const raw = process.env.CLAUDE_COWORK_EXTRA_ALLOWED_ROOTS;
+  if (!raw) return [];
+  const roots = [];
+  for (const entry of raw.split(':')) {
+    const p = entry.trim();
+    if (!p || !path.isAbsolute(p)) continue;
+    let real;
+    try { real = fs.realpathSync(p); } catch (_) {
+      console.warn('[Cowork] CLAUDE_COWORK_EXTRA_ALLOWED_ROOTS: skipping unresolvable path: ' + p);
+      continue;
+    }
+    if (real === '/tmp' || real.startsWith('/tmp/')) {
+      console.warn('[Cowork] CLAUDE_COWORK_EXTRA_ALLOWED_ROOTS: skipping /tmp path: ' + real);
+      continue;
+    }
+    try {
+      const st = fs.statSync(real);
+      if (!st.isDirectory()) {
+        console.warn('[Cowork] CLAUDE_COWORK_EXTRA_ALLOWED_ROOTS: not a directory, skipping: ' + real);
+        continue;
+      }
+      if ((st.mode & 0o002) !== 0) {
+        console.warn('[Cowork] CLAUDE_COWORK_EXTRA_ALLOWED_ROOTS: skipping world-writable path: ' + real);
+        continue;
+      }
+    } catch (_) { continue; }
+    roots.push(real);
+  }
+  if (roots.length) {
+    console.log('[Cowork] Extra allowed roots: ' + roots.join(', '));
+  }
+  return roots;
+}
+
+var _extraAllowedRoots = loadExtraAllowedRoots();
+
+// Only the user's home directory (plus any validated extra roots above) is
+// an allowed root. No /tmp, no system dirs, no world-writable paths.
+var _allowedFsRoots = [_realHomeDir, ..._extraAllowedRoots];
 
 // Validate and resolve a path in one pass. No normalization, no
 // transformation. The input must be a clean absolute path as-given.
@@ -83,7 +128,12 @@ function getSpacesStore() {
   if (global.__coworkSpacesStore) return global.__coworkSpacesStore;
   const dirs = global.__coworkDirs;
   const localAgentRoot = dirs ? dirs.claudeLocalAgentRoot : path.join(_realHomeDir, '.config', 'Claude', 'local-agent-mode-sessions');
-  global.__coworkSpacesStore = createSpacesStore({ localAgentRoot, isPathAllowed: isPathWithinAllowedRoots, trace: vlog });
+  global.__coworkSpacesStore = createSpacesStore({
+    localAgentRoot,
+    isPathAllowed: isPathWithinAllowedRoots,
+    extraAllowedRoots: _extraAllowedRoots,
+    trace: vlog,
+  });
   return global.__coworkSpacesStore;
 }
 
@@ -657,6 +707,37 @@ function extractEipcUuid(channel) {
   return match ? match[1] : null;
 }
 
+// The real macOS space store emits 'space_event' on every mutation, and the
+// main process forwards each event to the requesting webContents over the
+// SAME channel the renderer invoked onSpaceEvent on (confirmed against the
+// bundle's dispatchOnSpaceEvent/`t.send(<same channel>, n)`). We reproduce
+// that here: subscribe the store's emitter to this webContents the first
+// time it calls onSpaceEvent, and push every event to it via .send() on the
+// exact same fullChannel string, until the webContents is destroyed.
+const _spaceEventSubscribedSenders = new WeakSet();
+function createSpaceEventDispatchHandler(fullChannel) {
+  return async (event) => {
+    const sender = event && event.sender;
+    if (!sender || typeof sender.send !== 'function' || _spaceEventSubscribedSenders.has(sender)) {
+      return { dispose: () => {} };
+    }
+    _spaceEventSubscribedSenders.add(sender);
+    const store = getSpacesStore();
+    const listener = (payload) => {
+      if (sender.isDestroyed && sender.isDestroyed()) {
+        store.off('space_event', listener);
+        return;
+      }
+      try { sender.send(fullChannel, payload); } catch (_) {}
+    };
+    store.on('space_event', listener);
+    if (typeof sender.once === 'function') {
+      sender.once('destroyed', () => store.off('space_event', listener));
+    }
+    return { dispose: () => store.off('space_event', listener) };
+  };
+}
+
 function proactivelyRegisterOverrides(ipcMainHandle, ipcMainRemoveHandler, registry, uuid) {
   if (_registeredUuids.has(uuid)) return _proactiveChannels;
   _registeredUuids.add(uuid);
@@ -667,7 +748,10 @@ function proactivelyRegisterOverrides(ipcMainHandle, ipcMainRemoveHandler, regis
       const fullChannel = `$eipc_message$_${uuid}_$_${ns}_$_${suffix}`;
       try {
         try { ipcMainRemoveHandler(fullChannel); } catch (_) {}
-        ipcMainHandle(fullChannel, handler);
+        const effectiveHandler = suffix === 'CoworkSpaces_$_onSpaceEvent'
+          ? createSpaceEventDispatchHandler(fullChannel)
+          : handler;
+        ipcMainHandle(fullChannel, effectiveHandler);
         _proactiveChannels.add(fullChannel);
       } catch (e) {
         // Handler already registered through another path
@@ -689,6 +773,7 @@ module.exports = {
   proactivelyRegisterOverrides,
   isProactiveChannel,
   isPathWithinAllowedRoots,
+  createSpaceEventDispatchHandler,
   PROACTIVE_ONLY_SUFFIXES,
   getMimeType,
   isBinaryMime,
