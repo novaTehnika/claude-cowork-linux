@@ -188,6 +188,14 @@ patch_index_apply_all() {
   patch_index "Patching origin validation for file:// preloads..." \
     '[A-Za-z0-9_$]+\.protocol===["`]file:["`]&&[A-Za-z0-9_$.]+\.app\.isPackaged===!0' \
     's/([A-Za-z0-9_$]+)\.protocol===["`]file:["`]&&[A-Za-z0-9_$.]+\.app\.isPackaged===!0/\1.protocol==="file:"/g'
+  # 19.x groups the file: check with the claude-ui://bundle origin before the
+  # isPackaged test: `(<origin>==="claude-ui://bundle"||t.protocol==="file:")
+  # &&u.app.isPackaged===!0`. The `)` defeats the pattern above, so every eipc
+  # interface validator (now built by one generic factory) rejected the file://
+  # renderer. Same fix: drop the isPackaged requirement for that group.
+  patch_index "Patching grouped origin validation for file:// preloads (19.x)..." \
+    '\.protocol===["`]file:["`]\)&&[A-Za-z0-9_$.]+\.app\.isPackaged===!0' \
+    's/(\.protocol===["`]file:["`]\))&&[A-Za-z0-9_$.]+\.app\.isPackaged===!0/\1/g'
 
   # Fix --effort xhigh: Claude Desktop may pass --effort xhigh but the SDK binary
   # only supports low/medium/high/max. Remap xhigh -> max in the CLI arg builder.
