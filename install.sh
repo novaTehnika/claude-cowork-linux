@@ -24,9 +24,12 @@ set -euo pipefail
 # Configuration
 # ============================================================
 
-VERSION="5.1.0"
-REPO_URL="https://github.com/johnzfitch/claude-cowork-linux.git"
-INSTALL_DIR="$HOME/.local/share/claude-desktop"
+VERSION="5.3.0"
+# Overridable so a fork/branch (or a local checkout) can be installed and tested
+# without editing this script. CLAUDE_REPO_REF is passed to `git clone --branch`.
+REPO_URL="${CLAUDE_REPO_URL:-https://github.com/johnzfitch/claude-cowork-linux.git}"
+REPO_REF="${CLAUDE_REPO_REF:-}"
+INSTALL_DIR="${CLAUDE_INSTALL_DIR:-$HOME/.local/share/claude-desktop}"
 INSTALL_FORCE=0
 
 # Minimum expected archive size (100MB) — applies to both DMG and ZIP
@@ -34,8 +37,30 @@ MIN_ARCHIVE_SIZE=100000000
 
 # Temp directory (cleaned up on exit)
 WORK_DIR=$(mktemp -d)
-cleanup() { rm -rf "$WORK_DIR" 2>/dev/null || true; }
-trap cleanup EXIT INT TERM
+# extract_archive() stages the new tree beside the live one and swaps at the
+# end; these track the two transient dirs so a die() anywhere in between
+# cannot strand them -- or worse, exit with the app moved aside and nothing
+# in its place.
+STAGING_DIR=""
+OLD_TREE_DIR=""
+cleanup() {
+    rm -rf "$WORK_DIR" 2>/dev/null || true
+    if [[ -n "$STAGING_DIR" ]]; then
+        rm -rf "$STAGING_DIR" 2>/dev/null || true
+    fi
+    # A failure between the two mvs of the swap leaves the app at *.old.$$
+    # with nothing at the live path -- put it back.
+    if [[ -n "$OLD_TREE_DIR" && -d "$OLD_TREE_DIR" && ! -d "$INSTALL_DIR/linux-app-extracted" ]]; then
+        mv "$OLD_TREE_DIR" "$INSTALL_DIR/linux-app-extracted" 2>/dev/null || true
+    fi
+}
+# INT/TERM must exit after cleaning up. A bare `trap cleanup INT` returns to
+# the script: an interrupt after `asar extract` deleted the staging dir, the
+# next mkdir -p recreated it empty, and the swap installed that empty tree
+# over the working one and reported success.
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 # Colors
 RED='\033[0;31m'
@@ -138,6 +163,65 @@ compat_read_last_tested() {
     fi
     # Baked-in fallback so a malformed/missing COMPAT.md never blocks install.
     printf '1.6259.1'
+}
+
+compat_read_pin() {
+    # compat_read_pin <version> <url|sha256> [compat_file]
+    #
+    # Reads one cell out of the "Pinning a tested version" table in COMPAT.md:
+    # the Anthropic CDN URL, or the recorded SHA-256, for <version>. Prints
+    # nothing and returns 1 when the version has no row yet, or when the cell
+    # is still the `<pending>` placeholder.
+    #
+    # The CDN URL embeds a per-release hash, so it cannot be derived from the
+    # version number -- it only exists if someone recorded it. Reading the
+    # table here means the installer can print the real URL instead of telling
+    # the user to go find it (issue #165).
+    local version="$1" field="$2" compat_file="${3:-}"
+    [[ -n "$version" ]] || return 1
+
+    # Resolve the column explicitly: treating "anything that isn't sha256" as
+    # the URL would turn a caller typo into a plausible-looking wrong answer,
+    # which is the one failure mode this whole helper exists to avoid.
+    local col
+    case "$field" in
+        url)    col=3 ;;
+        sha256) col=4 ;;
+        *)      printf 'compat_read_pin: unknown field %s (want url|sha256)\n' "${field:-<empty>}" >&2
+                return 2 ;;
+    esac
+
+    if [[ -z "$compat_file" ]]; then
+        compat_file="$(dirname "$0")/COMPAT.md"
+    fi
+    [[ -f "$compat_file" ]] || return 1
+
+    local value
+    value=$(awk -F'|' -v want="$version" -v col="$col" '
+        /^\|/ {
+            key = $2
+            gsub(/[[:space:]`]/, "", key)
+            if (key != want) next
+            if (NF <= 3) next
+            url = $3
+            gsub(/[[:space:]`]/, "", url)
+            # Both tables in COMPAT.md are keyed by version, so match on the
+            # shape of the row rather than its position: only the pinning
+            # table carries a URL in column 3 (the status table has [OK] and
+            # a date there).
+            if (url !~ /^https?:\/\//) next
+            if (col == 3) { print url; exit }
+            if (NF <= 4) next
+            cell = $4
+            gsub(/[[:space:]`]/, "", cell)
+            # `<pending>` (or any other placeholder) is not a usable value.
+            if (cell == "" || substr(cell, 1, 1) == "<") next
+            print cell
+            exit
+        }' "$compat_file")
+
+    [[ -n "$value" ]] || return 1
+    printf '%s' "$value"
 }
 
 compat_version_is_newer() {
@@ -290,12 +374,23 @@ setup_repo() {
             || log_info "Local repo has modifications, stubs will be synced from source"
         log_success "Repository updated"
     else
-        if [[ -d "$INSTALL_DIR" ]]; then
-            log_info "Existing non-git install dir found, will overlay"
+        # git clone refuses a non-empty destination, so "overlay" was never
+        # true -- it just deferred the failure to a bare git error. Matters
+        # more now that CLAUDE_INSTALL_DIR can point anywhere.
+        if [[ -d "$INSTALL_DIR" ]] && [[ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null)" ]]; then
+            die "Install dir exists and is not a git checkout: $INSTALL_DIR
+       git clone cannot populate a non-empty directory. Move it aside, remove
+       it, or set CLAUDE_INSTALL_DIR to a path that is empty or absent."
         fi
         log_info "Cloning claude-cowork-linux to $INSTALL_DIR..."
         mkdir -p "$(dirname "$INSTALL_DIR")"
-        git clone "$REPO_URL" "$INSTALL_DIR" || die "Failed to clone repository"
+        if [[ -n "$REPO_REF" ]]; then
+            log_info "Using ref: $REPO_REF ($REPO_URL)"
+            git clone --branch "$REPO_REF" "$REPO_URL" "$INSTALL_DIR" \
+                || die "Failed to clone repository at ref $REPO_REF"
+        else
+            git clone "$REPO_URL" "$INSTALL_DIR" || die "Failed to clone repository"
+        fi
         log_success "Repository cloned"
     fi
 }
@@ -486,21 +581,51 @@ get_archive() {
                     # Tell the user how to get the tested version. We do NOT
                     # download or redistribute the archive ourselves -- the
                     # user fetches it from Anthropic's CDN and passes it to us.
-                    # COMPAT.md records the CDN URL + SHA-256 for tested builds.
+                    # COMPAT.md records the CDN URL + SHA-256 for tested builds;
+                    # print the recorded ones inline rather than sending the
+                    # user off to find the row by hand (issue #165).
+                    local pin_url="" pin_sha="" pin_file
+                    pin_url=$(compat_read_pin "$last_tested" url "$script_dir/COMPAT.md") || pin_url=""
+                    pin_sha=$(compat_read_pin "$last_tested" sha256 "$script_dir/COMPAT.md") || pin_sha=""
+                    # Keep the archive's real extension: 7z reads both, but a
+                    # .zip saved as .dmg is confusing to anyone debugging later.
+                    pin_file="Claude-${last_tested}.dmg"
+                    [[ "$pin_url" == *.zip ]] && pin_file="Claude-${last_tested}.zip"
                     echo ""
                     echo "  To install the tested version ($last_tested):"
                     echo ""
-                    echo "  1. COMPAT.md lists the Anthropic CDN URL and SHA-256 for"
-                    echo "     tested builds under \"Pinning a tested version\":"
-                    echo "     https://github.com/johnzfitch/claude-cowork-linux/blob/master/COMPAT.md"
-                    echo ""
-                    echo "  2. Download it from that URL and verify the checksum"
-                    echo "     (-o names the file predictably; -fLO keeps the hash name):"
-                    echo "     curl -fL -o Claude-${last_tested}.dmg \"<CDN URL from COMPAT.md>\""
-                    echo "     sha256sum Claude-${last_tested}.dmg"
-                    echo ""
-                    echo "  3. Re-run the installer with the verified file:"
-                    echo "     CLAUDE_ARCHIVE=\"\$PWD/Claude-${last_tested}.dmg\" bash install.sh"
+                    if [[ -n "$pin_url" ]]; then
+                        echo "  1. Download it from Anthropic's CDN (-o names the file"
+                        echo "     predictably; -fLO would keep the long hash name):"
+                        echo "     curl -fL -o $pin_file \\"
+                        echo "       \"$pin_url\""
+                        echo ""
+                        if [[ -n "$pin_sha" ]]; then
+                            echo "  2. Verify the bytes match what was tested:"
+                            echo "     echo \"$pin_sha  $pin_file\" | sha256sum -c"
+                        else
+                            echo "  2. No SHA-256 is recorded for $last_tested yet. Compute it and"
+                            echo "     open a PR filling it into COMPAT.md so the next person can verify:"
+                            echo "     sha256sum $pin_file"
+                        fi
+                        echo ""
+                        echo "  3. Re-run the installer with the archive:"
+                        echo "     CLAUDE_ARCHIVE=\"\$PWD/$pin_file\" bash install.sh"
+                    else
+                        # No row recorded. The CDN URL embeds a per-release hash,
+                        # so we cannot construct one -- say so instead of printing
+                        # a placeholder the user has no way to fill in.
+                        echo "  COMPAT.md has no recorded CDN URL for $last_tested, and the URL"
+                        echo "  embeds a per-release hash that cannot be derived from the version"
+                        echo "  number. Options:"
+                        echo ""
+                        echo "  - Check the \"Pinning a tested version\" table for a nearby build:"
+                        echo "    https://github.com/johnzfitch/claude-cowork-linux/blob/master/COMPAT.md"
+                        echo "  - If you already have the archive, point the installer at it"
+                        echo "    (.zip or .dmg -- 7z reads both):"
+                        echo "    CLAUDE_ARCHIVE=/path/to/Claude.zip bash install.sh"
+                        echo "  - If you find the URL, please open a PR adding it to that table."
+                    fi
                     echo ""
                     die "Install paused. Re-run with CLAUDE_ARCHIVE set."
                     ;;
@@ -590,9 +715,24 @@ See README.md's compatibility table for distro-specific notes."
     local asar_file="$claude_app/Contents/Resources/app.asar"
     [[ -f "$asar_file" ]] || die "app.asar not found at: $asar_file"
 
-    # Extract on top of existing tree (overwrites stale files, preserves extras)
+    # Stage into a fresh tree beside the live one, swap at the end. Extracting
+    # on top of the existing tree accumulated every chunk of every asar version
+    # ever installed: chunk names are content-hashed, so an upgrade never
+    # overwrites the old bundle's files, it only adds new ones. Nothing loads
+    # the leftovers, but the doctor's cowork-patched grep and apply_patches'
+    # any_patched test both match on them -- so a bundle whose platform gate no
+    # longer matches our patterns (#189) still reports success on any machine
+    # that upgraded in place, with Cowork silently disabled. A fresh tree makes
+    # that failure loud everywhere, not just on fresh installs.
+    #
+    # The staging dir sits beside target_dir, not in $WORK_DIR: mktemp -d may
+    # be another filesystem, where the final mv degrades to a copy.
+    # Orphans from a previous interrupted run are ours to sweep.
+    rm -rf "$target_dir".staging.* "$target_dir".old.* 2>/dev/null || true
+    STAGING_DIR="$target_dir.staging.$$"
     log_info "Extracting app.asar..."
-    asar extract "$asar_file" "$target_dir" || die "Failed to extract app.asar"
+    asar extract "$asar_file" "$STAGING_DIR" || die "Failed to extract app.asar"
+    local target_dir="$STAGING_DIR"
 
     # Copy unpacked native modules if present
     local unpacked="$claude_app/Contents/Resources/app.asar.unpacked"
@@ -623,6 +763,20 @@ See README.md's compatibility table for distro-specific notes."
     if ! ls "$target_dir/resources/i18n"/*.json >/dev/null 2>&1; then
         log_warn "No i18n JSON files found in resources/i18n/ — the app may fail to start"
         log_warn "Try re-running the installer with a fresh download"
+    fi
+
+    # Swap. The live tree survives any failure above unchanged; from here,
+    # cleanup() restores it if the second mv never happens.
+    local live_dir="$INSTALL_DIR/linux-app-extracted"
+    if [[ -d "$live_dir" ]]; then
+        OLD_TREE_DIR="$live_dir.old.$$"
+        mv "$live_dir" "$OLD_TREE_DIR" || die "Failed to move the old tree aside"
+    fi
+    mv "$STAGING_DIR" "$live_dir" || die "Failed to move the staged tree into place"
+    STAGING_DIR=""
+    if [[ -n "$OLD_TREE_DIR" ]]; then
+        rm -rf "$OLD_TREE_DIR"
+        OLD_TREE_DIR=""
     fi
 
     log_success "Extracted app to linux-app-extracted/"
@@ -656,7 +810,9 @@ install_stubs() {
     mkdir -p "$target_dir/node_modules/@ant/claude-native"
 
     cp "$swift_src" "$target_dir/node_modules/@ant/claude-swift/js/index.js"
-    cp "$native_src" "$target_dir/node_modules/@ant/claude-native/index.js"
+    # index.js plus any sibling helper modules it require()s (e.g. safe_fs.js,
+    # added for the asar 1.22209.x safe-fs containment API).
+    cp "$stub_src"/stubs/@ant/claude-native/*.js "$target_dir/node_modules/@ant/claude-native/"
 
     # Copy frame-fix files
     for f in frame-fix-wrapper.js frame-fix-entry.js protocol-forwarder.js; do
@@ -675,9 +831,31 @@ install_stubs() {
     # from the install dir (via claude-desktop launcher) use current code
     if [[ "$stub_src" != "$INSTALL_DIR" && -d "$INSTALL_DIR" ]]; then
         log_info "Syncing stubs and launch scripts to install dir..."
+        # Name the missing file. Under `set -e` a bare cp failure aborts the
+        # install anyway, but with "cp: cannot stat ..." and no hint that the
+        # checkout is incomplete. patch-index.sh matters most: launch.sh sources
+        # it for its patch passes and refuses to start without it (#170), so a
+        # silent miss here would surface as a launcher that aborts every time.
+        # The stubs/ tree has to come along too. launch.sh re-syncs from
+        # $INSTALL_DIR/stubs into the extracted app on every start, and the
+        # launcher's protocol-forwarder search looks under it, so leaving it
+        # behind means an update installs fresh stubs and then has the old ones
+        # copied back over them on the next launch.
+        # install.sh, COMPAT.md, and enable-cowork.py ride along for the same
+        # reason: the generated launcher execs $INSTALL_DIR/install.sh for
+        # --doctor and --update, the launcher and doctor grep
+        # $INSTALL_DIR/COMPAT.md for the last-tested pin, and an --update run
+        # patches with $INSTALL_DIR/enable-cowork.py. Leaving them behind means
+        # every later --doctor/--update runs whatever version the install dir
+        # happened to hold — stale checks reporting false warnings against a
+        # current install.
+        [[ -d "$stub_src/stubs" ]] || die "stubs/ missing from $stub_src. Re-run from a complete checkout."
         cp -rf "$stub_src/stubs" "$INSTALL_DIR/"
-        cp -f "$stub_src/launch.sh" "$INSTALL_DIR/launch.sh"
-        cp -f "$stub_src/launch-devtools.sh" "$INSTALL_DIR/launch-devtools.sh"
+        local _f
+        for _f in launch.sh patch-index.sh install.sh COMPAT.md enable-cowork.py; do
+            [[ -f "$stub_src/$_f" ]] || die "$_f missing from $stub_src. Re-run from a complete checkout."
+            cp -f "$stub_src/$_f" "$INSTALL_DIR/$_f"
+        done
     fi
 
     log_success "Stubs installed"
@@ -722,7 +900,8 @@ seed_version_sentinel() {
 # ============================================================
 
 apply_patches() {
-    local index_js="$INSTALL_DIR/linux-app-extracted/.vite/build/index.js"
+    local build_dir="$INSTALL_DIR/linux-app-extracted/.vite/build"
+    local index_js="$build_dir/index.js"
     local script_dir
     script_dir=$(cd "$(dirname "$0")" && pwd)
     local patch_script=""
@@ -734,12 +913,88 @@ apply_patches() {
         patch_script="$INSTALL_DIR/enable-cowork.py"
     fi
 
-    if [[ -n "$patch_script" && -f "$index_js" ]]; then
-        log_info "Applying cowork patch..."
-        python3 "$patch_script" "$index_js" || log_warn "Patch may have already been applied"
+    # A missing index.js means there is nothing to patch yet, which is a
+    # legitimate state; a missing script of OURS means a broken checkout, and
+    # continuing would hand the user an install where Cowork was silently never
+    # enabled. Those deserve different answers, so don't fold them together.
+    if [[ ! -f "$index_js" ]]; then
+        log_warn "index.js not found at $index_js, skipping patches"
+        return
+    fi
+    if [[ -z "$patch_script" ]]; then
+        log_error "enable-cowork.py not found in $script_dir or $INSTALL_DIR."
+        log_error "Cowork will NOT be enabled. This usually means \$INSTALL_DIR is a"
+        log_error "checkout that could no longer fast-forward (a pinned CLAUDE_REPO_REF"
+        log_error "leaves it on a detached HEAD, and local edits block the pull)."
+        log_error "Fix it with: git -C \"$INSTALL_DIR\" checkout master && git -C \"$INSTALL_DIR\" pull"
+        return 0
+    fi
+
+    # Newer Claude Desktop builds emit index.js as a thin entry shim that
+    # require()s the real main code from an index.chunk-<hash>.js file (1.26832.0
+    # emits a second index2.chunk-<hash>.js series alongside it, and that is where
+    # the Cowork platform gate now lives), so the
+    # platform-gate / IPC / host-platform patterns live in the chunk, not in
+    # index.js. Patch index.js plus every chunk it require()s; enable-cowork.py
+    # is idempotent (marker-guarded) and reports "not found" harmlessly for
+    # files that don't contain a given pattern.
+    #
+    # Discovery comes from patch-index.sh rather than a private copy of the same
+    # find(1): launch.sh and PKGBUILD already share it, and a third copy is a
+    # third thing to forget when the bundle layout moves again (#170).
+    local discovery=""
+    if [[ -f "$script_dir/patch-index.sh" ]]; then
+        discovery="$script_dir/patch-index.sh"
+    elif [[ -f "$INSTALL_DIR/patch-index.sh" ]]; then
+        discovery="$INSTALL_DIR/patch-index.sh"
+    fi
+    local -a targets=()
+    if [[ -n "$discovery" ]]; then
+        # shellcheck source=patch-index.sh
+        source "$discovery"
+        patch_index_collect_targets "$build_dir"
+        targets=("${INDEX_TARGETS[@]+"${INDEX_TARGETS[@]}"}")
+    else
+        # Degrade, never abort. This runs AFTER the destructive `asar extract`
+        # above, so dying here would leave a half-installed tree and skip the
+        # rest of main() -- launcher, sentinel, doctor. master had no external
+        # dependency here at all, so aborting would make a run master completes
+        # into a hard failure. Warn loudly and fall back to the same find(1).
+        log_warn "patch-index.sh not found in $script_dir or $INSTALL_DIR; using inline chunk discovery."
+        log_warn "Your \$INSTALL_DIR checkout is stale (a pinned CLAUDE_REPO_REF leaves it"
+        log_warn "on a detached HEAD, and local edits block the pull). Repair it with:"
+        log_warn "  git -C \"$INSTALL_DIR\" checkout master && git -C \"$INSTALL_DIR\" pull"
+        targets=("$index_js")
+        local _chunk
+        while IFS= read -r _chunk; do
+            [[ -n "$_chunk" ]] && targets+=("$_chunk")
+        done < <(find "$build_dir" -maxdepth 1 -name 'index*.chunk-*.js' -type f | sort)
+    fi
+
+    # enable-cowork.py exits 0 when it finds (or has already patched) the
+    # platform gate in a file, and 1 otherwise. On split-entry builds the gate
+    # lives in exactly one chunk, so index.js (the shim) and the other files
+    # legitimately exit 1 — that is expected, not a failure. Only treat the run
+    # as successful if at least one target was patched; if none were, the bundle
+    # layout has changed and Cowork would not be enabled, so warn loudly rather
+    # than print a misleading "Patches applied".
+    log_info "Applying cowork patch to ${#targets[@]} file(s)..."
+    local t any_patched=""
+    for t in "${targets[@]}"; do
+        # --sweep: this loop is the sweep, so a file without the platform gate is
+        # an expected miss. Unflagged, enable-cowork.py reads such a miss as the
+        # stale-recipe error of #189, which would fire on index.js on every
+        # healthy split-entry install. Trailing the path on purpose -- see the
+        # note in enable-cowork.py's __main__.
+        if python3 "$patch_script" "$t" --sweep; then
+            any_patched=1
+        fi
+    done
+    if [[ -n "$any_patched" ]]; then
         log_success "Patches applied"
     else
-        log_warn "Patch script or index.js not found, skipping patches"
+        log_warn "Cowork patch matched no target: the platform gate was not found in index.js or any index*.chunk-*.js."
+        log_warn "The Claude Desktop bundle layout may have changed; Cowork may not be enabled. See the enable-cowork.py output above."
     fi
 }
 
@@ -750,80 +1005,108 @@ apply_patches() {
 create_launcher() {
     mkdir -p "$HOME/.local/bin"
 
-    cat > "$HOME/.local/bin/claude-desktop" << EOF
-#!/bin/bash
-# Claude Desktop for Linux -- launcher
-# Generated by install.sh v$VERSION
+    # Quoted heredoc: nothing in the launcher body is interpolated at generation
+    # time, so a value containing $(...) or backticks cannot be baked into the
+    # generated script and executed on every launch. The two real generation-time
+    # values are written separately, and the install dir goes through %q so it
+    # lands as a literal.
+    {
+        printf '%s\n' '#!/bin/bash' '# Claude Desktop for Linux -- launcher'
+        printf '# Generated by install.sh v%s\n\n' "$VERSION"
+        printf 'COWORK_DIR=%q\n' "$INSTALL_DIR"
+        cat << 'LAUNCHER'
+STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+LOG_DIR="${CLAUDE_LOG_DIR:-$STATE_HOME/claude-cowork/logs}"
+export CLAUDE_LOG_DIR="$LOG_DIR"
+mkdir -p "$LOG_DIR"
+chmod 700 "$LOG_DIR"
 
-COWORK_DIR="${INSTALL_DIR}"
-STATE_HOME="\${XDG_STATE_HOME:-\$HOME/.local/state}"
-LOG_DIR="\${CLAUDE_LOG_DIR:-\$STATE_HOME/claude-cowork/logs}"
-export CLAUDE_LOG_DIR="\$LOG_DIR"
-mkdir -p "\$LOG_DIR"
-chmod 700 "\$LOG_DIR"
-
-cd "\$COWORK_DIR"
+cd "$COWORK_DIR"
 
 # Asar version vs COMPAT.md: warn once per version mismatch.
 _warn_if_untested_asar() {
     local installed last_tested last_warned newer
-    installed=\$(cat "\$COWORK_DIR/.installed-asar-version" 2>/dev/null | tr -d '[:space:]')
-    [[ -z "\$installed" ]] && return 0
-    last_tested=\$(grep -oE '^<!-- LAST_TESTED_ASAR_VERSION=[^[:space:]]+ -->\$' \\
-        "\$COWORK_DIR/COMPAT.md" 2>/dev/null | head -1 \\
-        | sed -E 's/.*=([^[:space:]]+) -->/\\1/')
-    [[ -z "\$last_tested" || "\$installed" == "\$last_tested" ]] && return 0
-    newer=\$(printf '%s\\n%s\\n' "\$last_tested" "\$installed" | sort -V | tail -n1)
-    [[ "\$newer" != "\$installed" ]] && return 0
-    last_warned=\$(cat "\$LOG_DIR/.last-warned-asar-version" 2>/dev/null | tr -d '[:space:]')
-    [[ "\$last_warned" == "\$installed" ]] && return 0
-    printf >&2 '\\n[WARN] Installed asar %s is newer than last tested %s.\\n' "\$installed" "\$last_tested"
-    printf >&2 '[WARN] Some features may break. See COMPAT.md before reporting bugs:\\n'
-    printf >&2 '[WARN]   https://github.com/johnzfitch/claude-cowork-linux/blob/master/COMPAT.md\\n\\n'
-    printf '%s\\n' "\$installed" > "\$LOG_DIR/.last-warned-asar-version"
+    installed=$(cat "$COWORK_DIR/.installed-asar-version" 2>/dev/null | tr -d '[:space:]')
+    [[ -z "$installed" ]] && return 0
+    last_tested=$(grep -oE '^<!-- LAST_TESTED_ASAR_VERSION=[^[:space:]]+ -->$' \
+        "$COWORK_DIR/COMPAT.md" 2>/dev/null | head -1 \
+        | sed -E 's/.*=([^[:space:]]+) -->/\1/')
+    [[ -z "$last_tested" || "$installed" == "$last_tested" ]] && return 0
+    newer=$(printf '%s\n%s\n' "$last_tested" "$installed" | sort -V | tail -n1)
+    [[ "$newer" != "$installed" ]] && return 0
+    last_warned=$(cat "$LOG_DIR/.last-warned-asar-version" 2>/dev/null | tr -d '[:space:]')
+    [[ "$last_warned" == "$installed" ]] && return 0
+    printf >&2 '\n[WARN] Installed asar %s is newer than last tested %s.\n' "$installed" "$last_tested"
+    printf >&2 '[WARN] Some features may break. See COMPAT.md before reporting bugs:\n'
+    printf >&2 '[WARN]   https://github.com/johnzfitch/claude-cowork-linux/blob/master/COMPAT.md\n\n'
+    printf '%s\n' "$installed" > "$LOG_DIR/.last-warned-asar-version"
 }
 
-case "\${1:-}" in
-    --devtools) shift; export CLAUDE_DEVTOOLS=1; _warn_if_untested_asar; exec ./launch.sh "\$@" ;;
-    --debug)    shift; export CLAUDE_TRACE=1; _warn_if_untested_asar; exec ./launch.sh "\$@" ;;
+case "${1:-}" in
+    # Debug modes run in the foreground: their output is the point, and
+    # launch.sh only stays attached when it is given a foreground flag.
+    --debug)
+        shift
+        export CLAUDE_COWORK_VERBOSE=1 CLAUDE_COWORK_TRACE_IO=1
+        _warn_if_untested_asar
+        printf >&2 '[debug] Verbose IPC logging and CLI I/O tracing are on.
+'
+        printf >&2 '[debug] Trace log: %s/claude-swift-trace.log (redacted, but treat it as sensitive)
+' "$LOG_DIR"
+        exec ./launch.sh --dev "$@" ;;
+    --devtools|--inspect|--perf|--dev)
+        _warn_if_untested_asar; exec ./launch.sh "$@" ;;
     --doctor)   exec ./install.sh --doctor ;;
-    --update)   shift; exec ./install.sh --update "\$@" ;;
+    --update)   shift; exec ./install.sh --update "$@" ;;
     claude://*)
         # Protocol handler callback (e.g. OAuth redirect from browser).
         # Skip the full launch.sh setup — just forward the URL to the already-running
         # instance via Electron's single-instance mechanism.
-        FORWARDER="\$COWORK_DIR/protocol-forwarder.js"
-        if [ ! -f "\$FORWARDER" ]; then
-            nohup bash -c 'cd "\$1" && shift && exec ./launch.sh "\$@"' \\
-                -- "\$COWORK_DIR" "\$@" >> "\$LOG_DIR/startup.log" 2>&1 &
+        # install_stubs() copies this next to the extracted app, not to the
+        # install-dir root, so looking only at the root meant the fast path was
+        # never taken: every OAuth callback fell through to a full launch.sh
+        # run, which re-patches and repacks app.asar and starts a second
+        # Electron — the app appears to close and reopen mid-login. Check the
+        # locations it can actually land in.
+        FORWARDER=""
+        for _cand in \
+            "$COWORK_DIR/protocol-forwarder.js" \
+            "$COWORK_DIR/linux-app-extracted/protocol-forwarder.js" \
+            "$COWORK_DIR/stubs/frame-fix/protocol-forwarder.js"; do
+            if [ -f "$_cand" ]; then FORWARDER="$_cand"; break; fi
+        done
+        if [ -z "$FORWARDER" ]; then
+            nohup bash -c 'cd "$1" && shift && exec ./launch.sh "$@"' \
+                -- "$COWORK_DIR" "$@" >> "$LOG_DIR/startup.log" 2>&1 &
             disown
         else
             ELECTRON_BIN=""
-            if [[ -x "\$HOME/.local/lib/node_modules/electron/dist/electron" ]]; then
-                ELECTRON_BIN="\$HOME/.local/lib/node_modules/electron/dist/electron"
-            elif [[ -x "\$COWORK_DIR/squashfs-root/usr/lib/node_modules/electron/dist/electron" ]]; then
-                ELECTRON_BIN="\$COWORK_DIR/squashfs-root/usr/lib/node_modules/electron/dist/electron"
+            if [[ -x "$HOME/.local/lib/node_modules/electron/dist/electron" ]]; then
+                ELECTRON_BIN="$HOME/.local/lib/node_modules/electron/dist/electron"
+            elif [[ -x "$COWORK_DIR/squashfs-root/usr/lib/node_modules/electron/dist/electron" ]]; then
+                ELECTRON_BIN="$COWORK_DIR/squashfs-root/usr/lib/node_modules/electron/dist/electron"
             elif command -v electron >/dev/null 2>&1; then
-                ELECTRON_BIN="\$(command -v electron)"
+                ELECTRON_BIN="$(command -v electron)"
             fi
-            if [ -n "\$ELECTRON_BIN" ]; then
-                nohup "\$ELECTRON_BIN" "\$FORWARDER" "\$@" >> "\$LOG_DIR/startup.log" 2>&1 &
+            if [ -n "$ELECTRON_BIN" ]; then
+                nohup "$ELECTRON_BIN" "$FORWARDER" "$@" >> "$LOG_DIR/startup.log" 2>&1 &
                 disown
             else
-                nohup bash -c 'cd "\$1" && shift && exec ./launch.sh "\$@"' \\
-                    -- "\$COWORK_DIR" "\$@" >> "\$LOG_DIR/startup.log" 2>&1 &
+                nohup bash -c 'cd "$1" && shift && exec ./launch.sh "$@"' \
+                    -- "$COWORK_DIR" "$@" >> "$LOG_DIR/startup.log" 2>&1 &
                 disown
             fi
         fi
         ;;
     *)
         _warn_if_untested_asar
-        nohup bash -c 'cd "\$1" && shift && exec ./launch.sh "\$@"' \\
-            -- "\$COWORK_DIR" "\$@" >> "\$LOG_DIR/startup.log" 2>&1 &
+        nohup bash -c 'cd "$1" && shift && exec ./launch.sh "$@"' \
+            -- "$COWORK_DIR" "$@" >> "$LOG_DIR/startup.log" 2>&1 &
         disown
         ;;
 esac
-EOF
+LAUNCHER
+    } > "$HOME/.local/bin/claude-desktop"
 
     chmod +x "$HOME/.local/bin/claude-desktop"
 
@@ -1045,6 +1328,98 @@ PYEOF
 # ============================================================
 # Doctor: preflight validation
 # ============================================================
+
+# The darwin automount-root regex that enable-cowork.py rewrites (#172): any
+# lowercase alternation naming `home`, e.g. /^\/(net|home|network)(\/|$)/ in
+# 5.11492.5. Left in place, every folder under /home is refused, so a linked
+# claude.ai chat sees no home folders. (A Glob/Grep guard elsewhere in the
+# bundle, /^\/(net|home)\//i, lacks the (\/|$) tail and doesn't match.)
+AUTOMOUNT_DARWIN_RE='/\^[\]/[(]([a-z]+[|])*home([|][a-z]+)*[)][(][\]/[|][$][)]/'
+
+# patched | unpatched | absent (this build has no darwin automount rule).
+automount_patch_state() {
+    local build_dir="$1"
+    if grep -rqs --include='index.js' --include='index*.chunk-*.js' \
+        'cowork-automount-patched' "$build_dir" 2>/dev/null; then
+        echo patched
+    elif grep -rqsE --include='index.js' --include='index*.chunk-*.js' \
+        "$AUTOMOUNT_DARWIN_RE" "$build_dir" 2>/dev/null; then
+        echo unpatched
+    else
+        echo absent
+    fi
+}
+
+# Runs bubblewrap with the options a device_bash call uses
+# (stubs/cowork/bridge_sandbox.js): a user namespace with nested ones
+# disabled, size-capped tmpfs mounts (/dev/shm, /tmp), a folder bound by fd
+# with one hidden folder (a mode-000 read-only tmpfs) and one hidden file
+# (/dev/null bound over it) inside, and a read-only /dev and root.
+# Needs bubblewrap 0.10.0 or newer and unprivileged user namespaces.
+bridge_bwrap_probe() {
+    local roots=() d
+    for d in bin sbin lib lib64 lib32; do
+        if [[ -L "/$d" ]]; then
+            roots+=(--symlink "$(readlink "/$d")" "/$d")
+        elif [[ -d "/$d" ]]; then
+            roots+=(--ro-bind "/$d" "/$d")
+        fi
+    done
+    bwrap --unshare-user --disable-userns --unshare-pid --unshare-net \
+        --die-with-parent --clearenv \
+        --ro-bind /usr /usr "${roots[@]}" \
+        --proc /proc --dev /dev \
+        --size 1048576 --tmpfs /dev/shm --remount-ro /dev \
+        --size 1048576 --tmpfs /tmp \
+        --ro-bind-fd 3 /probe \
+        --perms 0000 --size 4096 --tmpfs /probe/usr --remount-ro /probe/usr \
+        --ro-bind /dev/null /probe/etc/passwd \
+        --remount-ro / \
+        -- /usr/bin/true 3</
+}
+
+# Where the app looks for bwrap, whatever PATH it or this script was started
+# with (bridge_sandbox.js starts it with PATH=/usr/bin:/bin). A bwrap only in
+# /usr/local/bin or ~/.local/bin is not found there.
+BRIDGE_SANDBOX_PATH="/usr/bin:/bin"
+
+# Why device_bash (commands from a linked claude.ai chat) can't run in its
+# sandbox here, one reason per line; prints nothing when it can. The app
+# refuses those commands rather than run them unsandboxed.
+#   $1  LSM list file (default /sys/kernel/security/lsm)
+#   $2  python used for the Landlock helper (default /usr/bin/python3)
+bridge_sandbox_problems() {
+    local lsm_file="${1:-/sys/kernel/security/lsm}"
+    local python="${2:-/usr/bin/python3}"
+    if ! PATH="$BRIDGE_SANDBOX_PATH" command -v bwrap >/dev/null 2>&1; then
+        echo "bubblewrap (bwrap) is not installed in ${BRIDGE_SANDBOX_PATH//:/ or }"
+    else
+        local err rc=0
+        err=$(PATH="$BRIDGE_SANDBOX_PATH" bridge_bwrap_probe 2>&1 >/dev/null) || rc=$?
+        if [[ $rc -ne 0 ]]; then
+            err="${err%%$'\n'*}"
+            echo "the bubblewrap probe failed (needs bubblewrap 0.10.0+ and unprivileged user namespaces): ${err:-exit $rc}"
+        fi
+    fi
+    if [[ ! -x "$python" ]]; then
+        echo "$python is missing (it applies the delete guard for read-write folders)"
+    fi
+    local abi=""
+    [[ -x "$python" ]] && abi=$("$python" -I -S -c "$LANDLOCK_ABI_PY" 2>/dev/null)
+    if [[ -r "$lsm_file" ]]; then
+        grep -qw landlock "$lsm_file" || echo "Landlock is not active (not listed in $lsm_file)"
+    elif ! [[ "$abi" =~ ^[0-9]+$ && "$abi" -ge 1 ]]; then
+        # No securityfs (some containers and VMs): the kernel's answer decides.
+        echo "can't tell whether Landlock is active ($lsm_file is unreadable)"
+    fi
+    if [[ "$abi" == 1 ]]; then
+        echo "Landlock here is ABI 1, and a read-write folder needs ABI 2 (Linux 5.19 or newer)"
+    fi
+}
+
+# Prints the kernel's Landlock ABI version (syscall 444 on x86_64 and aarch64;
+# the same query bridge_sandbox.js makes).
+LANDLOCK_ABI_PY='import ctypes;l=ctypes.CDLL(None,use_errno=True);l.syscall.restype=ctypes.c_long;print(l.syscall(444,None,ctypes.c_size_t(0),ctypes.c_uint32(1)))'
 
 doctor() {
     echo ""
@@ -1269,14 +1644,30 @@ doctor() {
     if [[ -d "$app_dir/.vite/build" ]]; then
         log_success "Extracted app: $app_dir"
         ok=$((ok + 1))
-        # Check cowork patch
-        if grep -q 'cowork-patched' "$app_dir/.vite/build/index.js" 2>/dev/null; then
+        # Check cowork patch. On split-entry builds the platform gate — and so
+        # the marker — lives in a chunk, not in the index.js shim, so grepping
+        # index.js alone always reported "not applied" on a correctly patched
+        # install and sent users into a pointless reinstall.
+        if grep -rqs --include='index.js' --include='index*.chunk-*.js' \
+            'cowork-patched' "$app_dir/.vite/build" 2>/dev/null; then
             log_success "Cowork patch: applied"
             ok=$((ok + 1))
         else
             log_warn "Cowork patch: not applied (run install.sh to apply)"
             warn=$((warn + 1))
         fi
+        # Check the automount patch (#172). Unpatched, the darwin rule refuses
+        # everything under /home: a linked claude.ai chat lists no home folders.
+        case "$(automount_patch_state "$app_dir/.vite/build")" in
+            patched)
+                log_success "Automount patch: applied"
+                ok=$((ok + 1))
+                ;;
+            unpatched)
+                log_warn "Automount patch: not applied -- folders under /home are refused, so a linked claude.ai chat sees no home folders (re-run install.sh; if this warning stays, this checkout's enable-cowork.py does not recognise this build's rule: update the checkout)"
+                warn=$((warn + 1))
+                ;;
+        esac
         # Check stubs
         if [[ -f "$app_dir/node_modules/@ant/claude-swift/js/index.js" ]]; then
             log_success "Swift stub: installed"
@@ -1287,6 +1678,17 @@ doctor() {
         fi
     else
         log_warn "Extracted app: not found at $app_dir (run install.sh)"
+        warn=$((warn + 1))
+    fi
+
+    # --- device_bash sandbox (commands from a linked claude.ai chat) ---
+    local bridge_problems
+    bridge_problems=$(bridge_sandbox_problems)
+    if [[ -z "$bridge_problems" ]]; then
+        log_success "device_bash sandbox: bubblewrap, Landlock and python3 ready"
+        ok=$((ok + 1))
+    else
+        log_warn "device_bash sandbox: can't run here, so commands from a linked claude.ai chat will be refused: $(paste -sd ';' - <<< "$bridge_problems" | sed 's/;/; /g')"
         warn=$((warn + 1))
     fi
 
@@ -1384,8 +1786,8 @@ main() {
     echo ""
 
     # --update flow: re-fetch the asar, re-extract, re-apply stubs and
-    # patches, re-seed the version sentinel. Skip launcher/env/icon
-    # setup (already in place from the original install).
+    # patches, re-seed the version sentinel, regenerate the launcher. Skip
+    # env/icon setup (already in place from the original install).
     if [[ "$update_only" -eq 1 ]]; then
         local archive_path="$WORK_DIR/Claude.archive"
         get_archive "$archive_path"
@@ -1397,6 +1799,11 @@ main() {
         apply_patches
         echo ""
         seed_version_sentinel
+        echo ""
+        # Regenerate the launcher too: it is generated code, and fixes to it
+        # (flag handling, the quoted heredoc of #176) otherwise only reach an
+        # install that is re-run from scratch.
+        create_launcher
         echo ""
         log_info "Update complete. Restart claude-desktop to pick up the new asar."
         exit 0
@@ -1453,8 +1860,9 @@ main() {
     echo "  claude-desktop       (or claude-cowork)"
     echo ""
     echo "Options:"
-    echo "  claude-desktop --debug      Enable trace logging"
-    echo "  claude-desktop --devtools   Open with DevTools"
+    echo "  claude-desktop --debug      Foreground, verbose IPC logging + CLI I/O trace"
+    echo "  claude-desktop --devtools   Foreground, with DevTools"
+    echo "  claude-desktop --inspect    Foreground, Node inspector on 127.0.0.1:9229"
     echo "  claude-desktop --doctor     Run preflight diagnostics"
     echo "  claude-desktop --update     Re-fetch the Claude Desktop asar"
     echo "  bash install.sh --force     Skip the download confirmation prompt"
@@ -1476,4 +1884,10 @@ main() {
     echo ""
 }
 
-main "$@"
+# Run main only when executed. `return` succeeds only in a sourced file, and
+# unlike a BASH_SOURCE comparison it stays true for `curl ... | bash`, where
+# BASH_SOURCE is unset. Sourcing is for tests (tests/test-extract-swap.sh
+# drives extract_archive against a fixture tree).
+if ! (return 0 2>/dev/null); then
+    main "$@"
+fi

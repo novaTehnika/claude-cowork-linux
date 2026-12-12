@@ -489,31 +489,42 @@ class SessionOrchestrator {
     } = context || {};
 
     // Fix: asar passes sharedCwdPath=false (boolean) instead of a path string.
-    // When falsy, recover from session metadata's userSelectedFolders so the CLI
-    // gets the correct cwd and project key persists across restarts.
+    // When falsy, recover from the SPAWNING session's metadata
+    // (userSelectedFolders) so the CLI gets the correct cwd and project key
+    // persists across restarts. Workspace bash spawns have ids of the form
+    // `oneshot-<uuid>`, so the session is found by processName. Never fall
+    // back to whichever session the UI touched last: with two sessions open,
+    // that ran one session's commands in the other's project folder.
     const trace = this._deps.trace || (() => {});
     let sharedCwdPath = rawSharedCwdPath;
     if (!sharedCwdPath || typeof sharedCwdPath !== 'string') {
       const sessionStore = this._deps.sessionStore;
       if (sessionStore) {
-        const activeInfo = sessionStore.getActiveSessionInfo();
-        if (activeInfo && activeInfo.preferredRoot) {
-          sharedCwdPath = activeInfo.preferredRoot;
-          trace('[cwd-fix] Recovered sharedCwdPath from active session: ' + sharedCwdPath);
-        } else if (typeof processId === 'string' && processId.startsWith('local_')) {
-          const sessionInfo = sessionStore.getSessionInfo(processId);
-          if (sessionInfo && sessionInfo.preferredRoot) {
-            sharedCwdPath = sessionInfo.preferredRoot;
-            trace('[cwd-fix] Recovered sharedCwdPath from session metadata: ' + sharedCwdPath);
-          }
+        let sessionInfo = null;
+        let source = null;
+        if (typeof processId === 'string' && processId.startsWith('local_')) {
+          sessionInfo = sessionStore.getSessionInfo(processId);
+          source = 'session id';
+        }
+        if (
+          !(sessionInfo && sessionInfo.preferredRoot) &&
+          typeof processName === 'string' &&
+          typeof sessionStore.getSessionInfoByProcessName === 'function'
+        ) {
+          sessionInfo = sessionStore.getSessionInfoByProcessName(processName);
+          source = 'process name';
+        }
+        if (sessionInfo && sessionInfo.preferredRoot) {
+          sharedCwdPath = sessionInfo.preferredRoot;
+          trace('[cwd-fix] Recovered sharedCwdPath from session metadata (' + source + '): ' + sharedCwdPath);
+        } else {
+          trace('[cwd-fix] No session metadata for process ' + processId + ' (' + processName + '); leaving sharedCwdPath unset');
         }
       }
     }
     const {
-      appSupportRoot,
       canonicalizePathForHostAccess,
       canonicalizeVmPathStrict,
-      claudeVmRoots,
       resolveClaudeBinaryPath,
       sessionsBase,
       translateVmPathStrict,
@@ -584,35 +595,18 @@ class SessionOrchestrator {
         return { success: false, error: 'Unexpected command' };
       }
     } else {
-      var passwdHome = global.__coworkPasswdHomedir || os.userInfo().homedir;
-      // Only build VM prefixes if appSupportRoot or claudeVmRoots is provided.
-      // Without an absolute base, path.join('', 'claude-code-vm') would yield
-      // a relative prefix that any relative command starting with that string
-      // could match (passing fs.existsSync via process.cwd() resolution).
-      const vmPrefixes = Array.isArray(claudeVmRoots) && claudeVmRoots.length > 0
-        ? claudeVmRoots.map((r) => path.resolve(r) + path.sep)
-        : (appSupportRoot && path.isAbsolute(appSupportRoot)
-            ? [path.join(appSupportRoot, 'claude-code-vm') + path.sep]
-            : []);
-      const fallbackPrefixes = [
-        ...vmPrefixes,
-        path.join(passwdHome, '.local/bin/'),
-        path.join(passwdHome, '.local/share/claude/'),
-        path.join(passwdHome, '.npm-global/bin/'),
-        path.join(os.userInfo().homedir, '.local/bin/'),
-        '/usr/local/bin/',
-        '/usr/bin/',
-      ];
-      if (normalizedCommand && fallbackPrefixes.some((p) => normalizedCommand.startsWith(p)) && fs.existsSync(normalizedCommand)) {
-        hostCommand = normalizedCommand;
-        trace('No exec registry, allowed absolute path: ' + normalizedCommand);
-      } else {
-        trace('Unexpected command blocked (no registry): "' + String(command) + '"');
-        if (typeof onError === 'function') {
-          onError(processId, 'Unexpected command: ' + String(command), '');
-        }
-        return { success: false, error: 'Unexpected command' };
+      // No second allowlist here. This used to fall back to its own prefix list
+      // -- overlapping with the registry's but not equal to it, matched on the
+      // raw path with no realpath -- which meant "may this command run" had two
+      // answers depending on whether the registry happened to be armed. The
+      // registry is installed at startup (frame-fix-wrapper) and startup_check
+      // asserts it (exec_capability_registry_armed), so its absence is a broken
+      // boot, not a mode to silently degrade into.
+      trace('Exec capability registry unavailable; refusing to spawn "' + String(command) + '"');
+      if (typeof onError === 'function') {
+        onError(processId, 'Exec capability registry unavailable', '');
       }
+      return { success: false, error: 'Exec capability registry unavailable' };
     }
 
     // Step 4: Translate VM paths in arguments to host paths
@@ -668,16 +662,6 @@ class SessionOrchestrator {
       trace,
       translateVmPathStrict,
     });
-
-    // Symlink global config (skills, commands, etc.) into session .claude dir
-    if (typeof hostConfigDir === 'string' && hostConfigDir.trim()) {
-      try {
-        const resolvedConfigDir = fs.realpathSync(hostConfigDir);
-        symlinkGlobalConfig(resolvedConfigDir, trace);
-      } catch (e) {
-        trace('WARNING: Could not resolve CLAUDE_CONFIG_DIR for global config symlinks: ' + e.message);
-      }
-    }
 
     // Step 8: Update sessions API with OAuth token if available
     const spawnOAuthToken = translatedEnvVars.CLAUDE_CODE_OAUTH_TOKEN;
@@ -1830,65 +1814,12 @@ function transformSdkMessages(messages, sessionIdOverride) {
   return mergeConsecutiveAssistantMessages(normalizedMessages);
 }
 
-// Global Claude Code config directory (skills, commands, settings, etc.)
+// Global Claude Code config directory (~/.claude). Cowork now reads the user's
+// global config (CLAUDE.md, settings.json, plugins, etc.) directly from this
+// standard location, so it no longer needs to be composed into per-session
+// config dirs. It is only referenced here to locate the user's local skills
+// for --plugin-dir injection.
 const GLOBAL_CLAUDE_DIR = path.join(global.__coworkPasswdHomedir || os.userInfo().homedir, '.claude');
-
-/**
- * Symlink global Claude Code config into a session's CLAUDE_CONFIG_DIR.
- *
- * The CLI uses CLAUDE_CONFIG_DIR as its config root, which points to the
- * per-session .claude dir. Without these symlinks, the CLI can't find
- * the user's global skills, commands, settings, hooks, or CLAUDE.md.
- *
- * Only read-mostly global config is symlinked. Session-specific dirs
- * (projects, plans, session-env, backups, shell-snapshots) are left alone
- * so transcript storage and session isolation work correctly.
- *
- * @param {string} sessionClaudeDir - Resolved host path to session .claude dir
- * @param {function} [trace] - Logging function
- */
-function symlinkGlobalConfig(sessionClaudeDir, trace = () => {}) {
-  if (!fs.existsSync(GLOBAL_CLAUDE_DIR)) {
-    trace('No global .claude dir found, skipping config symlinks');
-    return;
-  }
-
-  const GLOBAL_DIRS = ['commands', 'skills', 'agents', 'hooks', 'plugins'];
-  const GLOBAL_FILES = ['CLAUDE.md', 'settings.json', 'settings.local.json'];
-
-  trace('=== SYMLINK GLOBAL CONFIG ===');
-  trace('Global: ' + GLOBAL_CLAUDE_DIR);
-  trace('Session: ' + sessionClaudeDir);
-
-  for (const name of [...GLOBAL_DIRS, ...GLOBAL_FILES]) {
-    const globalPath = path.join(GLOBAL_CLAUDE_DIR, name);
-    const sessionPath = path.join(sessionClaudeDir, name);
-
-    if (!fs.existsSync(globalPath)) {
-      continue;
-    }
-
-    try {
-      const stat = fs.lstatSync(sessionPath);
-      if (stat.isSymbolicLink() && fs.readlinkSync(sessionPath) === globalPath) {
-        continue;
-      }
-      trace('  SKIP ' + name + ': session already has its own copy');
-      continue;
-    } catch (_) {
-      // lstatSync throws if path doesn't exist -- create the symlink
-    }
-
-    try {
-      fs.symlinkSync(globalPath, sessionPath);
-      trace('  LINKED ' + name + ' -> ' + globalPath);
-    } catch (e) {
-      trace('  ERROR linking ' + name + ': ' + e.message);
-    }
-  }
-
-  trace('=== END GLOBAL CONFIG ===');
-}
 
 function createSessionOrchestrator(deps) {
   const orchestrator = new SessionOrchestrator(deps);
@@ -1903,7 +1834,6 @@ module.exports = {
   SessionOrchestrator,
   createSessionOrchestrator,
   removeResumeArgs,
-  symlinkGlobalConfig,
   // Bridge credential helpers
   readRemoteSessionIdFromBridgeState,
   // Bridge spawn args (exported for testing)

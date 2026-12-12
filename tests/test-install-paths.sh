@@ -11,7 +11,7 @@
 #
 # Stages:
 #   1  Static analysis (bash -n, python -c)
-#   2  fetch-dmg.py output modes
+#   2  fetch-dmg.js output modes
 #   3  DMG download + extraction
 #   4  Stub baking + patching
 #   5  asar repack
@@ -129,18 +129,37 @@ stage_1() {
         fail "install.sh syntax check"
     fi
 
+    # launch.sh was missing from this list entirely, which is odd for a harness
+    # named after install paths: it is what every install actually execs.
+    if bash -n "$REPO_ROOT/launch.sh" 2>/dev/null; then
+        pass "launch.sh syntax OK"
+    else
+        fail "launch.sh syntax check"
+    fi
+
     if bash -n "$REPO_ROOT/PKGBUILD" 2>/dev/null; then
         pass "PKGBUILD syntax OK"
     else
         fail "PKGBUILD syntax check"
     fi
 
-    # Python syntax checks
-    if python3 -c "import py_compile; py_compile.compile('$REPO_ROOT/fetch-dmg.py', doraise=True)" 2>/dev/null; then
-        pass "fetch-dmg.py syntax OK"
+    if bash -n "$REPO_ROOT/patch-index.sh" 2>/dev/null; then
+        pass "patch-index.sh syntax OK"
     else
-        fail "fetch-dmg.py syntax check"
+        fail "patch-index.sh syntax check"
     fi
+
+    # fetch-dmg was rewritten from Python to Node; stage 2 already exercises its
+    # output modes by name. Check the file that exists, with the right tool.
+    if ! command -v node >/dev/null 2>&1; then
+        skip "fetch-dmg.js syntax (node not installed)"
+    elif node --check "$REPO_ROOT/fetch-dmg.js" 2>/dev/null; then
+        pass "fetch-dmg.js syntax OK"
+    else
+        fail "fetch-dmg.js syntax check"
+    fi
+
+    # Python syntax checks
 
     if python3 -c "import py_compile; py_compile.compile('$REPO_ROOT/enable-cowork.py', doraise=True)" 2>/dev/null; then
         pass "enable-cowork.py syntax OK"
@@ -150,7 +169,7 @@ stage_1() {
 }
 
 # ============================================================
-# Stage 2: fetch-dmg.py output modes
+# Stage 2: fetch-dmg.js output modes
 # ============================================================
 
 stage_2() {
@@ -274,14 +293,19 @@ stage_4() {
     mkdir -p "$app_dir/node_modules/@ant/claude-native"
     cp "$REPO_ROOT/stubs/@ant/claude-swift/js/index.js" \
        "$app_dir/node_modules/@ant/claude-swift/js/index.js"
-    cp "$REPO_ROOT/stubs/@ant/claude-native/index.js" \
-       "$app_dir/node_modules/@ant/claude-native/index.js"
+    # The whole module set. Copying index.js alone modelled the deployment
+    # wrongly, which is why this harness could pass against a tree that throws
+    # MODULE_NOT_FOUND the moment the stub is require()d -- exactly what the
+    # AUR and Nix recipes were shipping.
+    cp "$REPO_ROOT"/stubs/@ant/claude-native/*.js \
+       "$app_dir/node_modules/@ant/claude-native/"
 
     assert_file_exists "$app_dir/node_modules/@ant/claude-swift/js/index.js" "Swift stub installed"
     assert_file_exists "$app_dir/node_modules/@ant/claude-native/index.js" "Native stub installed"
+    assert_file_exists "$app_dir/node_modules/@ant/claude-native/safe_fs.js" "Native stub helper installed"
 
     # Copy frame-fix files
-    for f in frame-fix-entry.js frame-fix-wrapper.js; do
+    for f in frame-fix-entry.js frame-fix-wrapper.js protocol-forwarder.js; do
         if [[ -f "$REPO_ROOT/stubs/frame-fix/$f" ]]; then
             cp "$REPO_ROOT/stubs/frame-fix/$f" "$app_dir/$f"
         fi
@@ -406,7 +430,7 @@ stage_6() {
                 { test -x \$HOME/.local/bin/claude-cowork && test ! -L \$HOME/.local/bin/claude-cowork; } && echo "COWORK_WRAPPER_OK" || echo "COWORK_WRAPPER_MISSING"
                 test -f \$HOME/.local/share/applications/claude.desktop && echo "DESKTOP_ENTRY_OK" || echo "DESKTOP_ENTRY_MISSING"
                 test -f \$HOME/.local/share/claude-desktop/linux-app-extracted/node_modules/@ant/claude-swift/js/index.js && echo "STUB_OK" || echo "STUB_MISSING"
-                grep -q cowork-patched \$HOME/.local/share/claude-desktop/linux-app-extracted/.vite/build/index.js 2>/dev/null && echo "PATCH_OK" || echo "PATCH_MISSING"
+                grep -rqs --include='index.js' --include='index*.chunk-*.js' cowork-patched \$HOME/.local/share/claude-desktop/linux-app-extracted/.vite/build 2>/dev/null && echo "PATCH_OK" || echo "PATCH_MISSING"
             "
         ' 2>&1) || {
         fail "Docker run failed"
@@ -552,7 +576,9 @@ stage_8() {
 
 main() {
     local start_stage="${1:-1}"
-    local end_stage="${2:-8}"
+    # A single argument selects exactly that stage, as the usage block above
+    # promises; it used to default end_stage to 8 and run N through 8.
+    local end_stage="${2:-${1:-8}}"
 
     echo -e "${BOLD}Claude Cowork Linux — Install Path Test Harness${NC}"
     echo -e "Repo: $REPO_ROOT"

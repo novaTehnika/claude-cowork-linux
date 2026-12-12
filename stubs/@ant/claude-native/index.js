@@ -25,7 +25,7 @@ const fs = require('fs');
 const { createDirs } = require('../../../cowork/dirs.js');
 const { redactCredentials } = require('../../../cowork/credential_classifier.js');
 const deviceKeyStore = require('../../../cowork/device_key_store.js');
-const safeFs = require('../../../cowork/safe_fs.js');
+const safeFs = require('./safe_fs.js');
 
 const LOG_PREFIX = '[claude-native-stub]';
 const DIRS = global.__coworkDirs || createDirs();
@@ -36,7 +36,14 @@ function log(...args) {
 
 function trace(category, msg, data = null) {
   const safeMsg = typeof msg === 'string' ? redactCredentials(msg) : msg;
-  const safeData = data != null ? JSON.parse(redactCredentials(JSON.stringify(data))) : null;
+  // trace() runs before the real work of showNotification, revealInFinder and
+  // the rest, so it must never throw: if redaction ever leaves text that is
+  // not JSON, keep the redacted string instead.
+  let safeData = null;
+  if (data != null) {
+    const redacted = redactCredentials(JSON.stringify(data));
+    try { safeData = JSON.parse(redacted); } catch (_) { safeData = redacted; }
+  }
   const entry = {
     ts: new Date().toISOString(),
     cat: category,
@@ -210,14 +217,6 @@ const nativeStub = {
   // Cowork remote-device registry / session bind, i.e. environment access.
   hardwareKeyGetOrCreate: (label) => deviceKeyStore.hardwareKeyGetOrCreate(label),
   hardwareKeySign: (label, data) => deviceKeyStore.hardwareKeySign(label, data),
-
-  // Safe-fs containment (CC-2885). The app refuses path-based opens and routes
-  // sandboxed file access through these openat(RESOLVE_BENEATH)-style methods.
-  openRootDir: (rootPath) => safeFs.openRootDir(rootPath),
-  openBeneath: (handle, segments, flags, mode) => safeFs.openBeneath(handle, segments, flags, mode),
-  mkdirBeneath: (handle, segments, mode) => safeFs.mkdirBeneath(handle, segments, mode),
-  unlinkBeneath: (handle, segments) => safeFs.unlinkBeneath(handle, segments),
-  renameBeneath: (handle, fromSegments, toSegments) => safeFs.renameBeneath(handle, fromSegments, toSegments),
 };
 
 // ============================================================
@@ -297,7 +296,8 @@ function get_app_info_for_file(filePath) {
 // Module initialization
 // ============================================================
 
-// NOTE: IPC handlers are registered in ipc-handler-setup.js (baked into app.asar)
+// NOTE: this module registers no IPC handlers. Linux overrides are installed
+// by frame-fix-wrapper.js from cowork/ipc_overrides.js.
 
 log('claude-native stub loaded successfully');
 
@@ -329,6 +329,9 @@ module.exports = {
   writeRegistryValue: write_registry_value,
   get_app_info_for_file,
   getAppInfoForFile: get_app_info_for_file,
+
+  // safe-fs containment API (asar 1.22209.x): openRootDir + *Beneath ops.
+  ...safeFs,
 
   // Native stub functions
   ...nativeStub,

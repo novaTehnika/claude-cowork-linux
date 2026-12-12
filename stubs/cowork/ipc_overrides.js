@@ -133,6 +133,10 @@ function getSpacesStore() {
     isPathAllowed: isPathWithinAllowedRoots,
     extraAllowedRoots: _extraAllowedRoots,
     trace: vlog,
+    // Reuse the wrapper's webContents broadcaster if this module (rather than
+    // frame-fix-wrapper's early block) is the one that constructs the store,
+    // so space mutations still reach the renderer live.
+    emit: (e) => { try { if (global.__coworkEmitSpaceEvent) global.__coworkEmitSpaceEvent(e); } catch (_) {} },
   });
   return global.__coworkSpacesStore;
 }
@@ -152,9 +156,9 @@ function createSpacesOverrides() {
     'CoworkSpaces_$_addLinkToSpace': async (event, spaceId, link) => store.addLinkToSpace(event, spaceId, link),
     'CoworkSpaces_$_removeLinkFromSpace': async (event, spaceId, linkId) => store.removeLinkFromSpace(event, spaceId, linkId),
     'CoworkSpaces_$_getAutoMemoryDir': async (event, spaceId) => store.getAutoMemoryDir(event, spaceId),
-    'CoworkSpaces_$_listFolderContents': async (event, folderPath) => store.listFolderContents(event, folderPath),
-    'CoworkSpaces_$_readFileContents': async (event, filePath) => store.readFileContents(event, filePath),
-    'CoworkSpaces_$_openFile': async (event, filePath) => store.openFile(event, filePath),
+    'CoworkSpaces_$_listFolderContents': async (event, spaceId, folderPath) => store.listFolderContents(event, spaceId, folderPath),
+    'CoworkSpaces_$_readFileContents': async (event, spaceId, filePath) => store.readFileContents(event, spaceId, filePath),
+    'CoworkSpaces_$_openFile': async (event, spaceId, filePath) => store.openFile(event, spaceId, filePath),
     'CoworkSpaces_$_copyFilesToSpaceFolder': async (event, spaceId, files) => store.copyFilesToSpaceFolder(event, spaceId, files),
     'CoworkSpaces_$_createSpaceFolder': async (event, spaceId, folderName) => store.createSpaceFolder(event, spaceId, folderName),
     'CoworkSpaces_$_classifySessions': async (event, sessions) => store.classifySessions(event, sessions),
@@ -256,12 +260,9 @@ function getExecFromDesktop(desktopFile) {
 // (malicious 'kitty' on $PATH) are blocked the same way $TERMINAL is.
 let _resolvedTerminal = undefined;
 
-const _TERMINAL_SAFE_DIRS = ['/usr/bin/', '/usr/local/bin/', '/usr/lib/', '/snap/bin/'];
-
 function validateTerminalBinary(binName) {
-  // Resolve the binary via `which` and confirm it lives in a system dir
-  // (or is accepted by the exec capability registry). Returns the
-  // resolved path or null.
+  // Resolve the binary via `which` and confirm the exec capability registry
+  // classifies it as a system binary. Returns the resolved path or null.
   var resolvedPath;
   try {
     resolvedPath = execFileSync('which', [binName], { encoding: 'utf-8', timeout: 3000, stdio: ['pipe', 'pipe', 'ignore'] }).trim();
@@ -270,15 +271,16 @@ function validateTerminalBinary(binName) {
   }
   if (!resolvedPath) return null;
   var registry = global.__coworkExecRegistry || null;
-  if (registry) {
-    var cap = registry.resolve(resolvedPath, []);
-    if (cap && (cap.capabilityId === 'system-cmd' || (typeof cap.capabilityId === 'string' && cap.capabilityId.indexOf('system-') === 0))) {
-      return resolvedPath;
-    }
+  if (!registry) {
+    // No local copy of the system-dir list to fall back to: that copy was a
+    // fourth answer to "may this command run", drifting from the registry's.
+    // The registry is armed at startup and asserted by startup_check, so its
+    // absence is a broken boot rather than a degraded mode.
+    console.warn('[Cowork] exec capability registry unavailable; not resolving terminal:', binName);
     return null;
   }
-  // Registry not available — fall back to system dir check.
-  if (_TERMINAL_SAFE_DIRS.some(function(d) { return resolvedPath.startsWith(d); })) {
+  var cap = registry.resolve(resolvedPath, []);
+  if (cap && typeof cap.capabilityId === 'string' && cap.capabilityId.indexOf('system-') === 0) {
     return resolvedPath;
   }
   return null;
@@ -374,8 +376,13 @@ function whichApplicationForFile(filename) {
 }
 
 // -- Override registry --
-// Keys are matched via channel.includes(key). This handles the
-// _$_Namespace_$_Method pattern regardless of UUID prefix.
+// Keys are matched via channel.endsWith(key) (see matchOverride below). This
+// handles the _$_Namespace_$_Method pattern regardless of UUID prefix.
+//
+// endsWith, not includes: anchoring at the end means a key can only be shadowed
+// by another key that is a suffix of it, which is checkable by inspecting this
+// table. Under includes, any key appearing anywhere in a longer channel name
+// would match, so an unrelated channel could pick up a handler.
 
 function createOverrideRegistry(getProcessState) {
   return {
@@ -392,6 +399,24 @@ function createOverrideRegistry(getProcessState) {
     'ComputerUseTcc_$_openSystemSettings': async () => {},
     'ComputerUseTcc_$_getCurrentSessionGrants': async () => ([]),
     'ComputerUseTcc_$_revokeGrant': async () => {},
+
+    // BuddyBleTransport — the phone-pairing BLE transport is macOS-only and has
+    // no Linux binding, so nothing registers this channel. The renderer invokes
+    // reportState during session startup; with no handler the invoke rejects and
+    // surfaces as "Uncaught (in promise) ... No handler registered" (issue #161).
+    // Accept the state report and drop it: there is no transport to report to.
+    // This is a pure no-op — it grants nothing and answers no capability query.
+    'BuddyBleTransport_$_reportState': async () => {
+      vlog('[ipc:BuddyBleTransport.reportState] no BLE transport on Linux (no-op)');
+      return null;
+    },
+
+    // DeviceRegistry — deliberately NOT overridden. signCreateSessionBind asks
+    // the app to sign a session/device binding assertion; the asar's own handler
+    // throws "device not registered (no row-PK for this account)" when the
+    // account has no registered device. Stubbing a synthetic signature or a
+    // fake "registered" answer would forge a device-identity check that the
+    // server relies on, so the failure is left to surface honestly. See #161.
 
     // ClaudeVM — report VM as running and ready (webapp expects string "ready")
     'ClaudeVM_$_getRunningStatus': async () => CLAUDE_VM_RUNNING_STATUS,
@@ -695,9 +720,20 @@ const PROACTIVE_ONLY_SUFFIXES = new Set([
   'Startup_$_setStartupOnLoginEnabled',
   'Startup_$_isMenuBarEnabled',
   'Startup_$_setMenuBarEnabled',
+  // BuddyBleTransport — proactive because nothing on Linux ever registers the
+  // claude.buddy channel, so there is no registration to intercept (#161).
+  'BuddyBleTransport_$_reportState',
 ]);
 
 const EIPC_NAMESPACES = ['claude.web', 'claude.hybrid', 'claude.settings'];
+
+// Suffixes that live under a namespace outside EIPC_NAMESPACES. Kept as a
+// per-suffix override rather than widening EIPC_NAMESPACES, so adding one
+// namespace doesn't also register every other proactive suffix under it.
+const PROACTIVE_NAMESPACE_OVERRIDES = {
+  'BuddyBleTransport_$_reportState': ['claude.buddy'],
+};
+
 const _registeredUuids = new Set();
 const _proactiveChannels = new Set();
 
@@ -707,51 +743,17 @@ function extractEipcUuid(channel) {
   return match ? match[1] : null;
 }
 
-// The real macOS space store emits 'space_event' on every mutation, and the
-// main process forwards each event to the requesting webContents over the
-// SAME channel the renderer invoked onSpaceEvent on (confirmed against the
-// bundle's dispatchOnSpaceEvent/`t.send(<same channel>, n)`). We reproduce
-// that here: subscribe the store's emitter to this webContents the first
-// time it calls onSpaceEvent, and push every event to it via .send() on the
-// exact same fullChannel string, until the webContents is destroyed.
-const _spaceEventSubscribedSenders = new WeakSet();
-function createSpaceEventDispatchHandler(fullChannel) {
-  return async (event) => {
-    const sender = event && event.sender;
-    if (!sender || typeof sender.send !== 'function' || _spaceEventSubscribedSenders.has(sender)) {
-      return { dispose: () => {} };
-    }
-    _spaceEventSubscribedSenders.add(sender);
-    const store = getSpacesStore();
-    const listener = (payload) => {
-      if (sender.isDestroyed && sender.isDestroyed()) {
-        store.off('space_event', listener);
-        return;
-      }
-      try { sender.send(fullChannel, payload); } catch (_) {}
-    };
-    store.on('space_event', listener);
-    if (typeof sender.once === 'function') {
-      sender.once('destroyed', () => store.off('space_event', listener));
-    }
-    return { dispose: () => store.off('space_event', listener) };
-  };
-}
-
 function proactivelyRegisterOverrides(ipcMainHandle, ipcMainRemoveHandler, registry, uuid) {
   if (_registeredUuids.has(uuid)) return _proactiveChannels;
   _registeredUuids.add(uuid);
   for (const suffix of PROACTIVE_ONLY_SUFFIXES) {
     const handler = registry[suffix];
     if (!handler) continue;
-    for (const ns of EIPC_NAMESPACES) {
+    for (const ns of (PROACTIVE_NAMESPACE_OVERRIDES[suffix] || EIPC_NAMESPACES)) {
       const fullChannel = `$eipc_message$_${uuid}_$_${ns}_$_${suffix}`;
       try {
         try { ipcMainRemoveHandler(fullChannel); } catch (_) {}
-        const effectiveHandler = suffix === 'CoworkSpaces_$_onSpaceEvent'
-          ? createSpaceEventDispatchHandler(fullChannel)
-          : handler;
-        ipcMainHandle(fullChannel, effectiveHandler);
+        ipcMainHandle(fullChannel, handler);
         _proactiveChannels.add(fullChannel);
       } catch (e) {
         // Handler already registered through another path
@@ -767,13 +769,13 @@ function isProactiveChannel(channel) {
 }
 
 module.exports = {
+  getExtraAllowedRoots: () => _extraAllowedRoots.slice(),
   createOverrideRegistry,
   matchOverride,
   extractEipcUuid,
   proactivelyRegisterOverrides,
   isProactiveChannel,
   isPathWithinAllowedRoots,
-  createSpaceEventDispatchHandler,
   PROACTIVE_ONLY_SUFFIXES,
   getMimeType,
   isBinaryMime,

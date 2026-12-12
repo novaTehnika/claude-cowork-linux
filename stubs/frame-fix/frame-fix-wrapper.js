@@ -30,10 +30,60 @@ if (typeof systemPreferences.getUserDefault !== 'function') {
     return undefined;
   };
 }
+if (typeof systemPreferences.registerDefaults !== 'function') {
+  systemPreferences.registerDefaults = function(defaults) {
+    // no-op on Linux — NSUserDefaults registration domain has no equivalent.
+    // Kept consistent with getUserDefault() above, which returns undefined.
+  };
+}
 if (typeof systemPreferences.promptTouchID !== 'function') {
   systemPreferences.promptTouchID = function(reason) {
     return Promise.reject(new Error('Touch ID unavailable on Linux'));
   };
+}
+// The rest of the macOS-only systemPreferences surface, in one pass rather than
+// one method per release (#191, #195): each of these is @platform darwin in
+// Electron's typings, so a darwin-gated callsite reached under the platform
+// spoof throws "is not a function" -- and at module load that kills launch.
+// Every answer to a capability or trust question is the refusing one: no
+// Touch ID, no accessibility trust, no media access. Notification
+// subscriptions hand back a distinct positive id so a caller that stores it
+// and later unsubscribes (or tests it for truthiness) behaves, but nothing is
+// ever delivered.
+{
+  let _nextSubscriptionId = 1;
+  const _subscribe = function(event, callback) { return _nextSubscriptionId++; };
+  const _noop = function() { /* no-op on Linux */ };
+  const _macOnlySystemPreferences = {
+    removeUserDefault: _noop,
+    postNotification: _noop,
+    postLocalNotification: _noop,
+    postWorkspaceNotification: _noop,
+    subscribeNotification: _subscribe,
+    subscribeLocalNotification: _subscribe,
+    subscribeWorkspaceNotification: _subscribe,
+    unsubscribeNotification: _noop,
+    unsubscribeLocalNotification: _noop,
+    unsubscribeWorkspaceNotification: _noop,
+    canPromptTouchID: function() { return false; },
+    isTrustedAccessibilityClient: function(prompt) { return false; },
+    getMediaAccessStatus: function(mediaType) { return 'denied'; },
+    askForMediaAccess: function(mediaType) { return Promise.resolve(false); },
+    isSwipeTrackingFromScrollEventsEnabled: function() { return false; },
+    getEffectiveAppearance: function() {
+      // Report what Linux actually resolved rather than inventing a value.
+      try {
+        const { nativeTheme } = require('electron');
+        if (nativeTheme) return nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
+      } catch (_) {}
+      return 'unknown';
+    },
+  };
+  for (const _name of Object.keys(_macOnlySystemPreferences)) {
+    if (typeof systemPreferences[_name] !== 'function') {
+      systemPreferences[_name] = _macOnlySystemPreferences[_name];
+    }
+  }
 }
 
 // Patch macOS-only Electron app methods (NSUserActivity / Handoff APIs).
@@ -52,6 +102,12 @@ if (_earlyApp) {
     // WebAuthn (passkey/security-key) setup is macOS-only; absent on Linux
     // Electron, so the darwin-gated callsite throws and crashes launch. See #128.
     'configureWebAuthn',
+    // App-wide hide/show is an NSApplication concept: @platform darwin in
+    // Electron's typings, absent on Linux. Linux has per-window minimize, not
+    // an application-level hidden state, so these are no-ops and isHidden()
+    // below reports "not hidden" to match.
+    'hide',
+    'show',
   ];
   for (const _m of _macOnlyAppMethods) {
     if (typeof _earlyApp[_m] !== 'function') {
@@ -62,6 +118,14 @@ if (_earlyApp) {
   // by a confirm dialog but stub it defensively so a stray call can't crash.
   if (typeof _earlyApp.moveToApplicationsFolder !== 'function') {
     _earlyApp.moveToApplicationsFolder = function() { return false; };
+  }
+
+  // isHidden() is the reader for the hide/show pair stubbed above. It returns a
+  // boolean rather than nothing, so it cannot go in the no-op list: a caller
+  // that branches on it would read undefined. Seen 2026-09-05 as
+  // "TypeError: o.app.isHidden is not a function" from a BrowserWindow handler.
+  if (typeof _earlyApp.isHidden !== 'function') {
+    _earlyApp.isHidden = function() { return false; };
   }
 }
 
@@ -90,10 +154,60 @@ const { createDirs } = require('./cowork/dirs.js');
 const { createSessionOrchestrator } = require('./cowork/session_orchestrator.js');
 const { createSessionStore } = require('./cowork/session_store.js');
 const { createIpcTap } = require('./cowork/ipc_tap.js');
-const { createOverrideRegistry, matchOverride, extractEipcUuid, proactivelyRegisterOverrides, isProactiveChannel, createSpaceEventDispatchHandler } = require('./cowork/ipc_overrides.js');
+const { createOverrideRegistry, matchOverride, extractEipcUuid, proactivelyRegisterOverrides, isProactiveChannel, getExtraAllowedRoots } = require('./cowork/ipc_overrides.js');
 const { createAutoPermissionsCap } = require('./cowork/auto_permissions_cap.js');
 const { createBridgeCanary } = require('./cowork/bridge_canary.js');
-const { redactHomeDir } = require('./cowork/credential_classifier.js');
+const { redactHomeDir, redactUrl } = require('./cowork/credential_classifier.js');
+
+// ── CoworkSpaces live events ────────────────────────────────────────────────
+// The renderer subscribes to space mutations via ipcRenderer.on(<channel>) and
+// patches its UI in place (upsert on created/updated, drop on deleted). On
+// macOS the native Swift module pushes these events; on Linux the spaces store
+// had no transport, so create / archive / delete / add-folder only became
+// visible after an app restart (which re-runs getAllSpaces()). We push the
+// event to every live webContents on the onSpaceEvent channel for each EIPC
+// UUID observed on a CoworkSpaces channel at handler-registration time. The set
+// is seeded with the UUID shipped in the tested asar so the cold path (a
+// mutation before any handler registered) still reaches a listening renderer;
+// sending on a channel nobody listens to is a harmless no-op.
+const _coworkEipcUuids = new Set(['f03aa98e-d1a9-4267-bc94-7de792a6d4be']);
+
+function noteCoworkEipcUuid(channel, uuid) {
+  if (uuid && typeof channel === 'string' && channel.indexOf('CoworkSpaces') >= 0) {
+    _coworkEipcUuids.add(uuid);
+  }
+}
+
+// Space payloads carry space names and registered folder paths, so the event
+// goes to app UI only. <webview> contents host embedded, non-app content
+// (artifact previews and the like) and must never receive it; anything whose
+// type we can't determine is treated as a webview and skipped (fail-closed).
+function isAppRenderer(contents) {
+  if (typeof contents.getType !== 'function') return false;
+  let type;
+  try { type = contents.getType(); } catch (_) { return false; }
+  return type === 'window' || type === 'browserView';
+}
+
+function emitCoworkSpaceEvent(payload) {
+  if (!payload || typeof payload !== 'object') return;
+  let list;
+  try {
+    list = require('electron').webContents.getAllWebContents();
+  } catch (_) { return; }
+  for (const contents of list) {
+    if (!contents) continue;
+    if (typeof contents.isDestroyed === 'function' && contents.isDestroyed()) continue;
+    if (!isAppRenderer(contents)) continue;
+    for (const uuid of _coworkEipcUuids) {
+      const channel = '$eipc_message$_' + uuid + '_$_claude.web_$_CoworkSpaces_$_onSpaceEvent';
+      try { contents.send(channel, payload); } catch (_) {}
+    }
+  }
+}
+// Expose so ipc_overrides.js reuses the same transport when it (rather than the
+// early block below) is the site that constructs the shared spaces store.
+global.__coworkEmitSpaceEvent = emitCoworkSpaceEvent;
 
 // Single cap instance for the process. Closure-private state lives inside
 // the factory; we just keep the wrapHandler reference. The cap is one of
@@ -552,6 +666,96 @@ function coworkSpaceRoute(targetUrl) {
   }
 }
 
+// Issue #174: the welcome screen's heading picks its platform word from the
+// darwin spoof we present to the Cowork gate, so signed-out Linux users see
+// "Claude for Mac". Un-spoofing isn't an option -- that's the whole
+// mechanism -- so this rewrites the rendered text node in place: strike
+// through "Mac" (U+0336 combining overlay, so it stays a plain string that
+// survives minifier rotation) and append "Linux".
+//
+// The observer is deliberately short-lived, and that is the whole design
+// constraint here. Watching document.body with { subtree, characterData } and
+// running a full-document TreeWalker in the callback -- the obvious way to
+// write this -- means every streamed token mutates a text node and triggers a
+// walk of every text node in the document: quadratic in conversation length,
+// running forever, to fix a cosmetic label on a screen the user sees once
+// before signing in. Instead:
+//
+//   - a successful rewrite disconnects the observer; the heading is a
+//     signed-out artifact and there is nothing left to watch for on that page;
+//   - a deadline disconnects it on pages where the heading never appears,
+//     which is every signed-in session;
+//   - childList only. A remount inserts the heading as a subtree, which is a
+//     childList record. An in-place edit of an existing text node from some
+//     other string to exactly "Mac" is missed, and is not a shape this screen
+//     produces;
+//   - a burst of records coalesces into one walk per frame.
+//
+// So the cost is bounded to the first seconds of a navigation, and the
+// dom-ready/did-navigate handlers below re-arm it on the next one. The
+// tradeoff is a welcome screen that remounts mid-page, with no navigation and
+// after the deadline, keeps its "Mac" -- a label, not a break.
+var MAC_LINUX_OBSERVER_DEADLINE_MS = 15000;
+
+function buildMacLinuxRewriteScript() {
+  return [
+    '(function(){',
+    '  try {',
+    '    if (!document.body) return;',
+    '    var STRIKE = "\\u0336";',
+    '    function struck(s) { return s.split("").join(STRIKE) + STRIKE; }',
+    '    function rewrite() {',
+    '      var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);',
+    '      var node, hit = false;',
+    '      while ((node = walker.nextNode())) {',
+    '        if (node.nodeValue !== "Mac") continue;',
+    '        var el = node.parentElement, depth = 0;',
+    '        while (el && depth < 5) {',
+    '          if (el.textContent && el.textContent.trim() === "Claude for Mac") {',
+    '            node.nodeValue = struck("Mac") + " Linux";',
+    '            hit = true;',
+    '            break;',
+    '          }',
+    '          el = el.parentElement;',
+    '          depth++;',
+    '        }',
+    '      }',
+    '      return hit;',
+    '    }',
+    '    function release(o) {',
+    '      try { o.disconnect(); } catch (e) {}',
+    '      if (window.__coworkMacLinuxObserver === o) { window.__coworkMacLinuxObserver = null; }',
+    '    }',
+    // Defer to a live observer BEFORE walking. The handlers below inject on
+    // both dom-ready and did-navigate, so without this the second injection
+    // pays for a second full-document walk while an observer is already
+    // watching for the very thing it would find. An observer is only installed
+    // when a walk found nothing, and a heading can only appear afterwards via a
+    // mutation -- which is what the observer is subscribed to. So there is
+    // nothing the redundant walk could catch that the live observer will not.
+    // (Its walk is rAF-scheduled, so in a backgrounded window the rewrite lands
+    // a little later than an immediate walk would. That is a heading nobody is
+    // looking at.) The global is nulled on release, so non-null means connected.
+    '    var live = window.__coworkMacLinuxObserver;',
+    '    if (live) return;',
+    '    if (rewrite()) return;',
+    '    var queued = false;',
+    '    var observer = new MutationObserver(function () {',
+    '      if (queued) return;',
+    '      queued = true;',
+    '      requestAnimationFrame(function () {',
+    '        queued = false;',
+    '        if (rewrite()) { release(observer); }',
+    '      });',
+    '    });',
+    '    window.__coworkMacLinuxObserver = observer;',
+    '    observer.observe(document.body, { childList: true, subtree: true });',
+    '    setTimeout(function () { release(observer); }, ' + MAC_LINUX_OBSERVER_DEADLINE_MS + ');',
+    '  } catch (e) {}',
+    '})();',
+  ].join('\n');
+}
+
 // Build the JS injected into the renderer to perform client-side navigation.
 // The route is JSON-encoded (never string-concatenated raw) so a hostile space
 // name/URL cannot break out of the string literal into executable code.
@@ -621,7 +825,11 @@ try {
 try {
   const _electron = require('electron');
   const { createSpacesStore } = require('./cowork/spaces_store.js');
-  const _earlyAllowedRoots = [PASSWD_HOMEDIR];
+  // Opt-in CLAUDE_COWORK_EXTRA_ALLOWED_ROOTS (validated in ipc_overrides.js).
+  // This early store is the one ipc_overrides reuses, so the extra roots must
+  // be applied here too or space-folder registration never sees them.
+  const _earlyExtraRoots = getExtraAllowedRoots();
+  const _earlyAllowedRoots = [PASSWD_HOMEDIR, ..._earlyExtraRoots];
   function _earlyIsPathAllowed(filePath) {
     if (typeof filePath !== 'string' || !path.isAbsolute(filePath)) return false;
     const normalized = path.normalize(filePath);
@@ -654,7 +862,9 @@ try {
       'Claude', 'local-agent-mode-sessions'
     ),
     isPathAllowed: _earlyIsPathAllowed,
+    extraAllowedRoots: _earlyExtraRoots,
     trace: (msg) => console.log(msg),
+    emit: emitCoworkSpaceEvent,
   });
   global.__coworkSpacesStore = _spacesStore;
 
@@ -675,9 +885,9 @@ try {
     addLinkToSpace: async (_e, id, l) => _spacesStore.addLinkToSpace(_e, id, l),
     removeLinkFromSpace: async (_e, id, l) => _spacesStore.removeLinkFromSpace(_e, id, l),
     getAutoMemoryDir: async (_e, id) => _spacesStore.getAutoMemoryDir(_e, id),
-    listFolderContents: async (_e, p) => _spacesStore.listFolderContents(_e, p),
-    readFileContents: async (_e, p) => _spacesStore.readFileContents(_e, p),
-    openFile: async (_e, p) => _spacesStore.openFile(_e, p),
+    listFolderContents: async (_e, id, p) => _spacesStore.listFolderContents(_e, id, p),
+    readFileContents: async (_e, id, p) => _spacesStore.readFileContents(_e, id, p),
+    openFile: async (_e, id, p) => _spacesStore.openFile(_e, id, p),
     copyFilesToSpaceFolder: async (_e, id, f) => _spacesStore.copyFilesToSpaceFolder(_e, id, f),
     createSpaceFolder: async (_e, id, n) => _spacesStore.createSpaceFolder(_e, id, n),
     classifySessions: async (_e, s) => _spacesStore.classifySessions(_e, s),
@@ -781,13 +991,19 @@ try {
   console.log('[TMPDIR] os.tmpdir() patched');
   console.log('[VM_BUNDLE] Ready: ' + claudeVmBundle);
 
-  // The asar wraps all git commands with a "disclaimer" binary on macOS
-  // (Helpers/disclaimer git <args>). Since we spoof process.platform to
-  // "darwin", this codepath activates on Linux too. The binary doesn't
-  // exist in the Linux Electron distribution, causing ENOENT on every
-  // git operation (diff, status, etc). Create a transparent passthrough
-  // so the wrapper is a no-op — identical to what the asar's own
-  // non-darwin branch does (returns the command unchanged).
+  // The asar routes spawns through a "disclaimer" binary on macOS
+  // (Helpers/disclaimer <cmd> <args>) — not just git: anything reaching the
+  // bundle's spawnAsync, plus a dozen direct callsites. Since we spoof
+  // process.platform to "darwin", that codepath activates on Linux too, and
+  // the binary doesn't exist here.
+  //
+  // So we create a fail-closed stub and intercept the spawn: the interception
+  // is where the wrapper's argv is unwrapped, macOS-shaped paths are translated
+  // to their Linux equivalents, and admission is deferred to the exec
+  // capability registry. That makes this the seam through which we see the
+  // bundle's spawn decisions — see resolveDisclaimerCommand for why the wrap
+  // must not be patched out of the bundle, and why this unwrap must never grow
+  // a policy of its own.
   const disclaimerDir = path.join(path.dirname(process.resourcesPath), 'Helpers');
   const disclaimerBin = path.join(disclaimerDir, 'disclaimer');
   {
@@ -884,10 +1100,29 @@ try {
   function wrapFsMethod(obj, name) {
     const orig = obj[name];
     if (typeof orig !== 'function' || obj[name].__coworkSessionsPatched) return;
-    obj[name] = function(p, ...rest) {
+    const wrapped = function(p, ...rest) {
       return orig.call(this, rewritePath(p), ...rest);
     };
-    obj[name].__coworkSessionsPatched = true;
+    // Carry over what Node hangs on some fs functions: realpath.native and
+    // realpathSync.native, exists' util.promisify.custom. A bare wrapper
+    // dropped them, and asar 5.x runs promisify(fs.realpath.native) when its
+    // settings resolver loads: promisify(undefined) throws
+    // ERR_INVALID_ARG_TYPE, the resolver never loads, and the local policy
+    // gate reports "managed settings could not be read" (#205). Function
+    // extras take a path first, so they get the same /sessions/ rewrite.
+    for (const key of Reflect.ownKeys(orig)) {
+      if (key === 'length' || key === 'name' || key === 'prototype') continue;
+      const desc = Object.getOwnPropertyDescriptor(orig, key);
+      if (typeof desc.value === 'function') {
+        const extra = desc.value;
+        desc.value = function(p, ...rest) {
+          return extra.call(this, rewritePath(p), ...rest);
+        };
+      }
+      try { Object.defineProperty(wrapped, key, desc); } catch (_) {}
+    }
+    wrapped.__coworkSessionsPatched = true;
+    obj[name] = wrapped;
   }
 
   const PATH_METHODS = [
@@ -1265,7 +1500,8 @@ try {
           }
         }
         if (url && url.length < 2048 && /^claude:\/\/[a-zA-Z0-9\-._~:/?#\[\]@!$&()*+,;=%]+$/.test(url)) {
-          console.log('[SingleInstance] forwarding URL via open-url: ' + url);
+          // Redacted: the query string is the OAuth authorization code.
+          console.log('[SingleInstance] forwarding URL via open-url: ' + redactUrl(url));
           app.emit('open-url', { preventDefault: function() {} }, url);
         }
       } catch (e) {
@@ -1371,9 +1607,11 @@ Module.prototype.require = function(id) {
         _appRef.on('web-contents-created', (_ev, contents) => {
           contents.on('dom-ready', () => {
             contents.insertCSS(_fixCSS).catch(() => {});
+            contents.executeJavaScript(buildMacLinuxRewriteScript()).catch(() => {});
           });
           contents.on('did-navigate', () => {
             contents.insertCSS(_fixCSS).catch(() => {});
+            contents.executeJavaScript(buildMacLinuxRewriteScript()).catch(() => {});
           });
           // Issue #147: convert a full-page navigation to a locally-created
           // Cowork space into an in-app SPA route change, so it loads from IPC
@@ -1456,6 +1694,7 @@ Module.prototype.require = function(id) {
         // catch them. Proactive registration on ipcMain provides a fallback.
         const uuid = extractEipcUuid(channel);
         if (uuid) {
+          noteCoworkEipcUuid(channel, uuid);
           proactivelyRegisterOverrides(originalHandle, originalRemoveHandler, ipcOverrides, uuid);
         }
 
@@ -1518,6 +1757,14 @@ Module.prototype.require = function(id) {
         console.log('[Frame Fix] Stubbed systemPreferences.getUserDefault:', key);
         return undefined;
       };
+      // Guarded, unlike the overrides above (which deliberately force a
+      // Linux answer): this one only exists to fill a gap, so an Electron
+      // that implements registerDefaults keeps its own.
+      if (typeof module.systemPreferences.registerDefaults !== 'function') {
+        module.systemPreferences.registerDefaults = function(defaults) {
+          console.log('[Frame Fix] Stubbed systemPreferences.registerDefaults');
+        };
+      }
       console.log('[Frame Fix] systemPreferences patched for Linux');
     }
 
@@ -1635,6 +1882,7 @@ Module.prototype.require = function(id) {
           // handlers the asar never registers (ComputerUseTcc, CoworkSpaces).
           const uuid = extractEipcUuid(channel);
           if (uuid) {
+            noteCoworkEipcUuid(channel, uuid);
             proactivelyRegisterOverrides(originalHandle, originalRemoveHandler, ipcOverrides, uuid);
           }
 
@@ -1643,14 +1891,7 @@ Module.prototype.require = function(id) {
             if (channel.includes('CoworkSpaces')) {
               console.log('[Cowork] OVERRIDE applied for: ' + channel.split('_$_').pop());
             }
-            // onSpaceEvent is a subscription channel, not request/response —
-            // bind the real push-dispatch handler to this exact channel
-            // string instead of the plain no-op registry entry, so spaces
-            // created/updated here reach the renderer live (no restart).
-            const effectiveHandler = channel.endsWith('CoworkSpaces_$_onSpaceEvent')
-              ? createSpaceEventDispatchHandler(channel)
-              : overrideHandler;
-            return origIpcHandle(channel, effectiveHandler);
+            return origIpcHandle(channel, overrideHandler);
           }
           return origIpcHandle(channel, asarAdapter.wrapHandler(channel, handler));
         };
@@ -1696,18 +1937,33 @@ Module.prototype.require = function(id) {
           const origUnregisterAll = module.globalShortcut.unregisterAll.bind(module.globalShortcut);
           const origIsRegistered = module.globalShortcut.isRegistered.bind(module.globalShortcut);
 
+          // Accelerators the portal refused, now held by Electron's own
+          // globalShortcut. With --enable-features=GlobalShortcutsPortal
+          // (launch.sh, PKGBUILD) that is Chromium's portal client, so a
+          // failure here degrades instead of silently binding nothing.
+          const electronHeld = new Set();
           module.globalShortcut.register = function(accelerator, callback) {
-            portal.register(accelerator, callback);
-            return true; // Match Electron's sync return
+            portal.register(accelerator, callback).then((ok) => {
+              if (ok) return;
+              console.warn('[Frame Fix] Portal shortcut failed for', accelerator, '-- falling back to Electron');
+              if (origRegister(accelerator, callback)) electronHeld.add(accelerator);
+            }).catch((e) => {
+              console.warn('[Frame Fix] Portal shortcut error for', accelerator, '--', e.message);
+              if (origRegister(accelerator, callback)) electronHeld.add(accelerator);
+            });
+            return true; // Electron's API is synchronous; the outcome is logged above
           };
           module.globalShortcut.unregister = function(accelerator) {
             portal.unregister(accelerator);
+            if (electronHeld.delete(accelerator)) origUnregister(accelerator);
           };
           module.globalShortcut.unregisterAll = function() {
             portal.unregisterAll();
+            if (electronHeld.size > 0) { electronHeld.clear(); origUnregisterAll(); }
           };
           module.globalShortcut.isRegistered = function(accelerator) {
-            return portal.isRegistered(accelerator);
+            return portal.isRegistered(accelerator)
+              || (electronHeld.has(accelerator) && origIsRegistered(accelerator));
           };
 
           // Clean up on quit
@@ -1807,10 +2063,24 @@ Module.prototype.require = function(id) {
   // On Linux, wrap the electron module in a Proxy to intercept the
   // non-configurable BrowserWindow getter (see native titlebar patch above).
   if (id === 'electron' && REAL_PLATFORM === 'linux' && global.__coworkPatchedBrowserWindow) {
+    // Claude Code release downloads go through curl instead of net.request,
+    // which stalls with no data on system Electron 44 (#204). See
+    // cowork/curl_download.js for the scope. Resolved lazily: reading
+    // module.net here would load Electron's net before the asar asks for it.
+    if (!global.__coworkNetRouter) {
+      try {
+        const { createNetRouter } = require('./cowork/curl_download.js');
+        global.__coworkNetRouter = createNetRouter({ log: (msg) => console.log(msg) });
+      } catch (e) {
+        console.warn('[curl-download] unavailable:', e.message);
+        global.__coworkNetRouter = (realNet) => realNet;
+      }
+    }
     return new Proxy(module, {
       get(target, prop) {
         if (prop === 'BrowserWindow') return global.__coworkPatchedBrowserWindow;
         if (prop === 'Tray' && global.__coworkPatchedTray) return global.__coworkPatchedTray;
+        if (prop === 'net') return global.__coworkNetRouter(target.net);
         return target[prop];
       },
       set(target, prop, value) {

@@ -431,3 +431,238 @@ test('wrapAliasedFileSystemHandler preserves structured relink-required errors f
     }
   );
 });
+
+// ── CoworkSpaces live-event broadcast ────────────────────────────────────────
+// Space payloads carry space names and registered folder paths. The broadcast
+// must reach app UI renderers only — <webview> contents host embedded, non-app
+// content and must never receive them.
+function loadSpaceEventEmitter(electronStub) {
+  const wrapperPath = path.join(__dirname, '..', '..', '..', 'stubs', 'frame-fix', 'frame-fix-wrapper.js');
+  const source = fs.readFileSync(wrapperPath, 'utf8');
+  const start = source.indexOf('const _coworkEipcUuids');
+  const end = source.indexOf('// Expose so ipc_overrides.js reuses the same transport');
+  if (start === -1 || end === -1 || end <= start) {
+    throw new Error('Failed to locate CoworkSpaces live-event block in ' + wrapperPath);
+  }
+  const context = {
+    require: (id) => {
+      if (id === 'electron') return electronStub;
+      throw new Error('Unexpected require: ' + id);
+    },
+    module: { exports: {} },
+  };
+  vm.createContext(context);
+  vm.runInContext(source.slice(start, end), context);
+  return context;
+}
+
+function fakeContents(type, sent, opts) {
+  return {
+    getType: () => type,
+    isDestroyed: () => Boolean(opts && opts.destroyed),
+    send: (channel, payload) => sent.push({ type, channel, payload }),
+  };
+}
+
+test('space events go to app renderers only, never to webviews', () => {
+  const sent = [];
+  const all = [
+    fakeContents('window', sent),
+    fakeContents('webview', sent),
+    fakeContents('browserView', sent),
+    fakeContents('remote', sent),
+    fakeContents('window', sent, { destroyed: true }),
+  ];
+  const ctx = loadSpaceEventEmitter({ webContents: { getAllWebContents: () => all } });
+
+  ctx.emitCoworkSpaceEvent({ type: 'created', space: { id: 's1', name: 'Alpha' } });
+
+  assert.deepEqual(sent.map(s => s.type), ['window', 'browserView'],
+    'only live window/browserView contents may receive space events');
+  for (const s of sent) {
+    assert.ok(s.channel.endsWith('_$_claude.web_$_CoworkSpaces_$_onSpaceEvent'), 'onSpaceEvent channel');
+    assert.equal(s.payload.space.name, 'Alpha');
+  }
+});
+
+test('contents with no determinable type are skipped (fail-closed)', () => {
+  const sent = [];
+  const all = [
+    { isDestroyed: () => false, send: (c, p) => sent.push({ c, p }) },            // no getType
+    { getType: () => { throw new Error('gone'); }, isDestroyed: () => false, send: (c, p) => sent.push({ c, p }) },
+  ];
+  const ctx = loadSpaceEventEmitter({ webContents: { getAllWebContents: () => all } });
+  ctx.emitCoworkSpaceEvent({ type: 'updated', space: { id: 's1' } });
+  assert.equal(sent.length, 0);
+});
+
+test('a new CoworkSpaces eIPC uuid is picked up; non-Cowork channels are ignored', () => {
+  const sent = [];
+  const all = [fakeContents('window', sent)];
+  const ctx = loadSpaceEventEmitter({ webContents: { getAllWebContents: () => all } });
+
+  ctx.noteCoworkEipcUuid('$eipc_message$_960045f6-0000-0000-0000-000000000000_$_claude.web_$_CoworkSpaces_$_getAllSpaces',
+    '960045f6-0000-0000-0000-000000000000');
+  ctx.noteCoworkEipcUuid('$eipc_message$_deadbeef-0000-0000-0000-000000000000_$_claude.web_$_SomethingElse_$_x',
+    'deadbeef-0000-0000-0000-000000000000');
+
+  ctx.emitCoworkSpaceEvent({ type: 'deleted', space: { id: 's1' } });
+
+  const uuids = sent.map(s => s.channel.split('_$_')[0].replace('$eipc_message$_', ''));
+  assert.ok(uuids.includes('960045f6-0000-0000-0000-000000000000'), 'observed CoworkSpaces uuid is used');
+  assert.ok(!uuids.includes('deadbeef-0000-0000-0000-000000000000'), 'non-CoworkSpaces uuid is not added');
+});
+
+test('a non-object payload is never broadcast', () => {
+  const sent = [];
+  const all = [fakeContents('window', sent)];
+  const ctx = loadSpaceEventEmitter({ webContents: { getAllWebContents: () => all } });
+  for (const bad of [null, undefined, 'x', 42]) ctx.emitCoworkSpaceEvent(bad);
+  assert.equal(sent.length, 0);
+});
+
+// The port spoofs process.platform === "darwin", so the asar reaches callsites
+// gated on macOS. app.hide/show/isHidden are all @platform darwin in Electron's
+// own typings and simply absent on Linux, so such a call throws. Observed
+// 2026-09-05 after a restart: "TypeError: o.app.isHidden is not a function",
+// caught by Sentry from a BrowserWindow handler. Same class as the
+// NSUserActivity stubs above (#104, #106).
+test('the wrapper stubs the macOS-only app visibility methods Linux Electron lacks', () => {
+  const wrapperPath = path.join(__dirname, '../../../stubs/frame-fix/frame-fix-wrapper.js');
+  const src = fs.readFileSync(wrapperPath, 'utf8');
+  const start = src.indexOf("const { systemPreferences, app: _earlyApp } = require('electron');");
+  const end = src.indexOf('// Inject frame fix and Cowork support before main app loads');
+  assert.ok(start !== -1 && end > start, 'early stub block not found — did the wrapper header move?');
+
+  // A Linux Electron app object: none of the darwin-only methods exist.
+  const app = {};
+  const systemPreferences = {};
+  const ctx = {
+    require: (id) => (id === 'electron' ? { systemPreferences, app } : require(id)),
+    process,
+    console,
+  };
+  vm.runInNewContext(src.slice(start, end), ctx);
+
+  assert.equal(typeof app.isHidden, 'function', 'isHidden must exist');
+  assert.equal(app.isHidden(), false, 'nothing is hidden app-wide on Linux');
+  assert.equal(typeof app.hide, 'function', 'hide must exist');
+  assert.equal(typeof app.show, 'function', 'show must exist');
+  assert.equal(app.hide(), undefined);
+  assert.equal(app.show(), undefined);
+});
+
+// #191/#195: darwin-only systemPreferences methods are absent on Linux
+// Electron, and the platform spoof routes the bundle into them -- at module
+// load, registerDefaults() killed launch. The rest of that surface is stubbed
+// in one pass, and every capability or trust question gets the refusing answer.
+test('the wrapper stubs the darwin-only systemPreferences surface with refusing answers', async () => {
+  const wrapperPath = path.join(__dirname, '../../../stubs/frame-fix/frame-fix-wrapper.js');
+  const src = fs.readFileSync(wrapperPath, 'utf8');
+  const start = src.indexOf("const { systemPreferences, app: _earlyApp } = require('electron');");
+  const end = src.indexOf('// Inject frame fix and Cowork support before main app loads');
+  assert.ok(start !== -1 && end > start, 'early stub block not found');
+
+  const run = (systemPreferences, extra = {}) => {
+    const ctx = {
+      require: (id) => (id === 'electron' ? { systemPreferences, app: {}, ...extra } : require(id)),
+      process, console, Promise,
+    };
+    vm.runInNewContext(src.slice(start, end), ctx);
+    return systemPreferences;
+  };
+
+  const sp = run({});
+  for (const name of ['registerDefaults', 'setUserDefault', 'getUserDefault', 'removeUserDefault',
+    'postNotification', 'postLocalNotification', 'postWorkspaceNotification',
+    'subscribeNotification', 'subscribeLocalNotification', 'subscribeWorkspaceNotification',
+    'unsubscribeNotification', 'unsubscribeLocalNotification', 'unsubscribeWorkspaceNotification',
+    'canPromptTouchID', 'promptTouchID', 'isTrustedAccessibilityClient',
+    'getMediaAccessStatus', 'askForMediaAccess', 'isSwipeTrackingFromScrollEventsEnabled',
+    'getEffectiveAppearance']) {
+    assert.equal(typeof sp[name], 'function', name + ' must be stubbed');
+  }
+  assert.doesNotThrow(() => sp.registerDefaults({ NSMenuEnableActionImages: false }));
+  assert.equal(sp.canPromptTouchID(), false);
+  await assert.rejects(() => sp.promptTouchID('x'));
+  assert.equal(sp.isTrustedAccessibilityClient(true), false);
+  assert.equal(sp.getMediaAccessStatus('microphone'), 'denied');
+  assert.equal(await sp.askForMediaAccess('camera'), false);
+  const a = sp.subscribeNotification('e', () => {});
+  const b = sp.subscribeWorkspaceNotification('e', () => {});
+  assert.ok(a > 0 && b > 0 && a !== b, 'subscription ids are distinct and truthy');
+  assert.equal(sp.getEffectiveAppearance(), 'unknown');
+  assert.equal(run({}, { nativeTheme: { shouldUseDarkColors: true } }).getEffectiveAppearance(), 'dark');
+
+  // A method Electron does provide is never replaced.
+  const real = () => 'real';
+  assert.equal(run({ getMediaAccessStatus: real }).getMediaAccessStatus, real);
+});
+
+// The require() hook overrides some systemPreferences methods on purpose (to
+// force a Linux answer: media access denied). registerDefaults is only a
+// gap-filler, so there it must be guarded like the early block, or an Electron
+// that implements it would lose its own (review on #196).
+test('the require hook does not replace an existing systemPreferences.registerDefaults', () => {
+  const wrapperPath = path.join(__dirname, '../../../stubs/frame-fix/frame-fix-wrapper.js');
+  const src = fs.readFileSync(wrapperPath, 'utf8');
+  const hook = src.slice(src.indexOf('Module.prototype.require = function'));
+  const assigns = hook.match(/module\.systemPreferences\.registerDefaults\s*=/g) || [];
+  assert.equal(assigns.length, 1, 'expected exactly one registerDefaults assignment in the hook');
+  assert.match(hook,
+    /if \(typeof module\.systemPreferences\.registerDefaults !== 'function'\) \{\s*module\.systemPreferences\.registerDefaults\s*=/,
+    'the hook assignment must be guarded by a typeof check');
+});
+
+// #205: asar 5.x promisifies fs.realpath.native when its settings resolver
+// loads. The /sessions/ fs redirect replaced fs.realpath with a bare wrapper,
+// so .native was undefined, promisify threw ERR_INVALID_ARG_TYPE, and the
+// local policy gate blocked every local Code session as "managed settings
+// could not be read".
+function loadSessionsFsPatch(fakeFs) {
+  const wrapperPath = path.join(__dirname, '..', '..', '..', 'stubs', 'frame-fix', 'frame-fix-wrapper.js');
+  const source = fs.readFileSync(wrapperPath, 'utf8');
+  const start = source.indexOf('(function patchFsSessionsPaths() {');
+  const marker = source.indexOf("console.log('[Sessions] fs path redirect", start);
+  const end = source.indexOf('})();', marker) + '})();'.length;
+  if (start === -1 || marker === -1 || end <= start) {
+    throw new Error('Failed to locate patchFsSessionsPaths in ' + wrapperPath);
+  }
+  const context = {
+    fs: fakeFs,
+    console: { log: () => {} },
+    global: { __coworkDirs: { claudeSessionsBase: '/base' } },
+    process,
+    require: (request) => (request === 'fs/promises' ? {} : require(request)),
+  };
+  vm.createContext(context);
+  vm.runInContext(source.slice(start, end), context, { filename: path.basename(wrapperPath) });
+  return fakeFs;
+}
+
+test('the /sessions/ fs redirect keeps realpath.native and exists promisify.custom (#205)', async () => {
+  const util = require('util');
+  const seen = [];
+  const realpath = (p, cb) => cb(null, p);
+  realpath.native = (p, cb) => { seen.push(['realpath.native', p]); cb(null, p); };
+  const realpathSync = (p) => p;
+  realpathSync.native = (p) => { seen.push(['realpathSync.native', p]); return p; };
+  const exists = (p, cb) => cb(true);
+  exists[util.promisify.custom] = async (p) => { seen.push(['exists.custom', p]); return true; };
+  const fakeFs = loadSessionsFsPatch({ realpath, realpathSync, exists });
+
+  assert.equal(typeof fakeFs.realpath.native, 'function');
+  assert.equal(typeof fakeFs.realpathSync.native, 'function');
+  // The asar 5.x load-time call: must not throw.
+  const nativeAsync = util.promisify(fakeFs.realpath.native);
+  assert.equal(await nativeAsync('/sessions/a/x'), '/base/a/x');
+  assert.equal(fakeFs.realpathSync.native('/sessions/a/y'), '/base/a/y');
+  assert.equal(await util.promisify(fakeFs.exists)('/sessions/a/z'), true);
+  assert.deepEqual(seen, [
+    ['realpath.native', '/base/a/x'],
+    ['realpathSync.native', '/base/a/y'],
+    ['exists.custom', '/base/a/z'],
+  ]);
+  // Paths outside /sessions/ pass through untouched.
+  assert.equal(fakeFs.realpathSync.native('/etc/claude-code'), '/etc/claude-code');
+});
