@@ -102,6 +102,7 @@
 patch_index_collect_targets() {
   local build_dir="$1" chunk
   INDEX_TARGETS=()
+  declare -gA PATCH_INDEX_MODIFIED=()
   if [ -f "$build_dir/index.js" ]; then
     INDEX_TARGETS+=("$build_dir/index.js")
     while IFS= read -r chunk; do
@@ -115,14 +116,20 @@ patch_index_collect_targets() {
 # Runs the sed against every main-process code file matching the guard; logs once
 # if any file matched. Minified identifiers are matched with [A-Za-z0-9_$]+ so the
 # patches keep working when a new build reshuffles variable names.
+#
+# One grep -l over every target, not one grep per file: 19.x splits the main
+# process into ~1100 chunks, and forking grep 1100 times per pass cost ~3.4 s a
+# pass (~50 s per launch). Files actually rewritten are recorded in
+# PATCH_INDEX_MODIFIED so the syntax check only has to look at those.
 patch_index() {
   local msg="$1" pat="$2" script="$3" f matched=""
-  for f in "${INDEX_TARGETS[@]+"${INDEX_TARGETS[@]}"}"; do
-    if grep -qE "$pat" "$f" 2>/dev/null; then
-      sed -i -E "$script" "$f"
-      matched=1
-    fi
-  done
+  [ "${#INDEX_TARGETS[@]}" -gt 0 ] || return 0
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    sed -i -E "$script" "$f"
+    PATCH_INDEX_MODIFIED["$f"]=1
+    matched=1
+  done < <(grep -lE -- "$pat" "${INDEX_TARGETS[@]}" 2>/dev/null)
   if [ -n "$matched" ]; then
     echo "$msg"
   elif [ "$PATCH_INDEX_WARN_ON_MISS" != "0" ]; then
@@ -148,8 +155,20 @@ patch_index() {
 # should not refuse to start an app that would otherwise work.
 patch_index_verify_syntax() {
   command -v node >/dev/null 2>&1 || return 0
-  local f bad=0
-  for f in "${INDEX_TARGETS[@]+"${INDEX_TARGETS[@]}"}"; do
+  local f bad=0 mode="${1:-all}"
+  local -a files=()
+  # --modified: only the files a patch_index pass rewrote this run. That is what
+  # patch_index_apply_all (i.e. every launch) uses: checking all ~1100 19.x
+  # chunks forked node 1100 times per launch (~100 s), and on Node < 24 it also
+  # flagged chunks we never touched. A launch that patches nothing checks
+  # nothing. Build callers (PKGBUILD, nix) call with no argument and keep the
+  # full check, because enable-cowork.py edits chunks outside patch_index.
+  if [ "$mode" = "--modified" ]; then
+    files=("${!PATCH_INDEX_MODIFIED[@]}")
+  else
+    files=("${INDEX_TARGETS[@]+"${INDEX_TARGETS[@]}"}")
+  fi
+  for f in "${files[@]+"${files[@]}"}"; do
     [ -f "$f" ] || continue
     if ! node --check "$f" 2>/dev/null; then
       echo "WARNING: $f fails node --check after patching" >&2
@@ -337,6 +356,12 @@ patch_index_apply_all() {
     fi
   fi
 
-  patch_index_verify_syntax || return 1
+  # Builds (PATCH_INDEX_STRICT_SYNTAX=1) check every chunk; the launcher, which
+  # re-runs this on every start, checks only what this run rewrote.
+  if [ "${PATCH_INDEX_STRICT_SYNTAX:-0}" = "1" ]; then
+    patch_index_verify_syntax || return 1
+  else
+    patch_index_verify_syntax --modified || return 1
+  fi
   return 0
 }
