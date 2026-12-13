@@ -243,6 +243,11 @@ const nativeStub = {
   // Named function groups of the add-on (e.g. "sableOtter", "foamyTrinket");
   // callers treat null as "the add-on has no such functions".
   nativeGroup: (_name) => null,
+  // File-panel / window-buffer calls (NSOpenPanel, AppKit backing stores).
+  setMacFilePanelGuard: (_on) => false,
+  setMacPanelFolderLook: (_on) => false,
+  readyMacFilePanel: () => false,
+  freeMacWindowBuffers: (_handle) => {},
 };
 
 // ============================================================

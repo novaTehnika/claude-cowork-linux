@@ -302,3 +302,40 @@ test('no descriptor is leaked by the new ops, on success or failure', async (t) 
   }
   assert.equal(count(), before);
 });
+
+// The bundle's dLe(path, true): openRootDir("/") then openBeneath(rootFd,
+// <every component of an absolute path>, 1074790400 /* macOS O_SEARCH */, 0).
+// This is how Directory.scratch() opens its root; it failed EACCES on Linux.
+test('a "/" root with the macOS O_SEARCH flag opens a directory for lookup', async (t) => {
+  const dir = tmpRoot(t);
+  fs.mkdirSync(path.join(dir, 'scratch'));
+  const slash = await openRoot(t, '/');
+  const segs = path.join(dir, 'scratch').split('/').filter(Boolean);
+  const fd = await safeFs.openBeneath(slash, segs, 1074790400, 0);
+  try {
+    assert.ok(fs.fstatSync(fd).isDirectory());
+    assert.equal(fs.readlinkSync('/proc/self/fd/' + fd), path.join(dir, 'scratch'));
+  } finally {
+    fs.closeSync(fd);
+  }
+});
+
+test('a "/" root still refuses dot-dot and separators in a segment', async (t) => {
+  const slash = await openRoot(t, '/');
+  await assert.rejects(() => safeFs.lstatBeneath(slash, ['..']), { code: 'EACCES' });
+  await assert.rejects(() => safeFs.lstatBeneath(slash, ['etc/passwd']), { code: 'EACCES' });
+});
+
+test('macOS O_NOFOLLOW_ANY is dropped, and a lone 0x100000 is left as the Linux bit it is', async (t) => {
+  const root = tmpRoot(t);
+  fs.writeFileSync(path.join(root, 'f'), 'x');
+  const r = await openRoot(t, root);
+  // O_RDONLY | macOS O_NOFOLLOW_ANY: opens like a plain read.
+  const fd = await safeFs.openBeneath(r, ['f'], fs.constants.O_RDONLY | 0x20000000, 0);
+  assert.ok(fs.fstatSync(fd).isFile());
+  fs.closeSync(fd);
+  // A final-component symlink is still refused by the O_NOFOLLOW we add.
+  const o = outside(t);
+  fs.symlinkSync(path.join(o, 'secret'), path.join(root, 'out'));
+  await assert.rejects(() => safeFs.openBeneath(r, ['out'], fs.constants.O_RDONLY | 0x20000000, 0));
+});

@@ -110,7 +110,7 @@ function resolveBeneath(root, segments, noFollowLeaf) {
     }
   }
   const target = path.resolve(base, ...segs);
-  if (target !== base && !target.startsWith(base + path.sep)) {
+  if (!isWithin(base, target)) {
     throw denied('safe-fs: path escapes root');
   }
   // Symlink defense: the nearest EXISTING ancestor must realpath within base,
@@ -123,7 +123,7 @@ function resolveBeneath(root, segments, noFollowLeaf) {
   }
   let realCur;
   try { realCur = fs.realpathSync(cur); } catch (_) { realCur = cur; }
-  if (realCur !== base && !realCur.startsWith(base + path.sep)) {
+  if (!isWithin(base, realCur)) {
     throw denied('safe-fs: symlinked path escapes root');
   }
   return target;
@@ -160,7 +160,10 @@ async function openRootDir(rootPath) {
 const PROC_FD = '/proc/self/fd/';
 
 function isWithin(base, p) {
-  return p === base || p.startsWith(base + path.sep);
+  // A root of "/" (the bundle opens "/" and walks a whole absolute path
+  // beneath it) has no trailing separator to add: base + "/" would be "//".
+  const prefix = base.endsWith(path.sep) ? base : base + path.sep;
+  return p === base || p.startsWith(prefix);
 }
 
 function fdCall(fn, ...args) {
@@ -429,9 +432,30 @@ const FLAG_MAP = {
   'sa+': fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_SYNC,
 };
 
+// The bundle believes it is on macOS (the platform is spoofed), so a few
+// numeric flags reach us as macOS literals that mean nothing -- or something
+// else -- to Linux open(2):
+//   0x40000000 O_EXEC + 0x00100000 O_DIRECTORY = O_SEARCH (open a directory
+//     for lookup only)  -> Linux O_PATH | O_DIRECTORY.
+//   0x20000000 O_NOFOLLOW_ANY (no symlink anywhere in the path) -> dropped;
+//     ancestors are pinned and verified beneath the root instead, and the
+//     final component still gets O_NOFOLLOW.
+// None of these bits is a valid Linux open flag, so translating them cannot
+// change the meaning of a genuine Linux flag word. 0x00100000 alone IS a Linux
+// bit (__O_SYNC), so it is only rewritten as part of O_SEARCH.
+const MAC_O_EXEC = 0x40000000;
+const MAC_O_DIRECTORY = 0x00100000;
+const MAC_O_NOFOLLOW_ANY = 0x20000000;
+function translateMacFlags(n) {
+  if (n & MAC_O_EXEC) {
+    n = (n & ~(MAC_O_EXEC | MAC_O_DIRECTORY)) | O_PATH | fs.constants.O_DIRECTORY;
+  }
+  return n & ~MAC_O_NOFOLLOW_ANY;
+}
+
 function numericFlags(flags) {
   if (flags == null) return FLAG_MAP.r;
-  if (typeof flags === 'number') return flags;
+  if (typeof flags === 'number') return translateMacFlags(flags);
   if (typeof flags === 'string' && Object.prototype.hasOwnProperty.call(FLAG_MAP, flags)) {
     return FLAG_MAP[flags];
   }

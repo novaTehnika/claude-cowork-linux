@@ -1590,6 +1590,12 @@ class SwiftAddonStub extends EventEmitter {
     this._onApiReachability = onApiReachability;
   }
 
+  // 19.x looks up named add-on function groups (e.g. "sableOtter", the
+  // computer-use teach overlay) here too; null = this add-on has none.
+  nativeGroup(_name) {
+    return null;
+  }
+
   async startVM(bundlePath, memoryGB) {
     console.log('[claude-swift] startVM() bundlePath=' + bundlePath + ' memoryGB=' + memoryGB);
     this._guestConnected = true;
