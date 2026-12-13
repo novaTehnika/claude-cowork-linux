@@ -217,6 +217,32 @@ const nativeStub = {
   // Cowork remote-device registry / session bind, i.e. environment access.
   hardwareKeyGetOrCreate: (label) => deviceKeyStore.hardwareKeyGetOrCreate(label),
   hardwareKeySign: (label, data) => deviceKeyStore.hardwareKeySign(label, data),
+
+  // ── 19.x additions ────────────────────────────────────────────────────
+  // macOS-only add-on calls the 19.x bundle makes. Each answer is the honest
+  // "not available here" the bundle already handles: guards report false (it
+  // then logs "guard not in place" rather than believing a guard it does not
+  // have), lookups return null, notifications are no-ops. None of these claim
+  // a protection or a measurement that Linux is not providing.
+
+  // Menu accelerator remap (Cmd+Plus / Cmd+.): false = not kept, menu unchanged.
+  keepMenuKey: (_label, _key) => false,
+  // Page print/menu/picker guards (AppKit-level). Not in place on Linux.
+  setMacPagePrintGuard: (_on) => false,
+  setMacPageMenuGuard: (_on) => false,
+  allowMacPagePrint: () => {},
+  allowMacPagePicker: () => {},
+  // Folder-upload guard (NSOpenPanel interception). Not in place on Linux.
+  setFolderUploadGuard: (_on, _cb) => false,
+  answerFolderUpload: (_id, _answer) => {},
+  // Tells the add-on whether the app's data folder is open in Finder.
+  setMacDataFolderOpen: (_open) => {},
+  // Per-process memory footprints: one entry per pid, null = unknown. The
+  // bundle already falls back to null for each pid when the add-on is absent.
+  readProcessFootprints: (pids) => Promise.resolve(Array.isArray(pids) ? pids.map(() => null) : []),
+  // Named function groups of the add-on (e.g. "sableOtter", "foamyTrinket");
+  // callers treat null as "the add-on has no such functions".
+  nativeGroup: (_name) => null,
 };
 
 // ============================================================

@@ -42,16 +42,64 @@ function denied(msg) {
   return Object.assign(new Error(msg), { code: 'EACCES' });
 }
 
+// Root handles come in two shapes, by app version:
+//   - up to the 1.2xxxx builds: an opaque object ({ __safeRoot, close }).
+//   - 18.x/19.x: a raw directory fd (a number). The bundle fstat()s it for the
+//     root's identity and fs.close()s it when done, so it must be a real fd.
+//     It also hands directory fds it got from openBeneath(..., O_DIRECTORY)
+//     back in as roots, as the native openat-style API allows.
+// For an fd, the root's path is the kernel's own path for that descriptor
+// (/proc/self/fd/N), read at the time of each op, and it must be a directory.
 function rootPathOf(root) {
+  if (typeof root === 'number') {
+    if (!Number.isInteger(root) || root < 0) throw denied('safe-fs: invalid root descriptor');
+    let st;
+    try { st = fs.fstatSync(root); } catch (_) { throw denied('safe-fs: root descriptor is not open'); }
+    if (!st.isDirectory()) throw denied('safe-fs: root descriptor is not a directory');
+    let real;
+    try { real = fs.readlinkSync(PROC_FD + root); } catch (_) {
+      throw denied('safe-fs: cannot verify the root (is /proc mounted?)');
+    }
+    // A removed directory reads back as "<path> (deleted)"; anything that is
+    // not an absolute path (pipe:, anon_inode:) is not a directory we can use.
+    if (!path.isAbsolute(real) || real.endsWith(' (deleted)')) {
+      throw denied('safe-fs: root directory is gone');
+    }
+    return real;
+  }
   if (!root || typeof root.__safeRoot !== 'string') {
     throw denied('safe-fs: a handle from openRootDir is required');
   }
   return root.__safeRoot;
 }
 
+// Which shape openRootDir hands back. CLAUDE_SAFEFS_ROOT_HANDLE=fd|object
+// overrides; otherwise it follows the running app's version (18+ -> fd).
+let _rootHandleMode = null;
+function setRootHandleMode(mode) {
+  if (mode !== null && mode !== 'fd' && mode !== 'object') throw new Error('bad root handle mode: ' + mode);
+  _rootHandleMode = mode;
+}
+function rootHandleMode() {
+  if (_rootHandleMode) return _rootHandleMode;
+  const env = process.env.CLAUDE_SAFEFS_ROOT_HANDLE;
+  if (env === 'fd' || env === 'object') return env;
+  try {
+    const v = require('electron').app.getVersion();
+    const major = parseInt(String(v).split('.')[0], 10);
+    if (Number.isFinite(major)) return major >= 18 ? 'fd' : 'object';
+  } catch (_) {}
+  return 'object';
+}
+
 // Join root + single-component segments and prove the result stays within the
 // root, rejecting separators, '.', '..', NUL, and symlinked-ancestor escapes.
-function resolveBeneath(root, segments) {
+//
+// noFollowLeaf: the op never follows the final component (lstat, O_PATH |
+// O_NOFOLLOW, rm of a link), so only the chain ABOVE it is realpath-checked;
+// a final-component symlink pointing out of the root is then reported as the
+// link it is instead of being refused.
+function resolveBeneath(root, segments, noFollowLeaf) {
   const base = rootPathOf(root);
   const segs = Array.isArray(segments) ? segments : [segments];
   for (const s of segs) {
@@ -67,7 +115,7 @@ function resolveBeneath(root, segments) {
   }
   // Symlink defense: the nearest EXISTING ancestor must realpath within base,
   // so a symlink in the existing portion of the chain can't redirect the op.
-  let cur = target;
+  let cur = noFollowLeaf && target !== base ? path.dirname(target) : target;
   while (!fs.existsSync(cur)) {
     const parent = path.dirname(cur);
     if (parent === cur) break;
@@ -93,7 +141,20 @@ async function openRootDir(rootPath) {
   if (!st.isDirectory()) {
     throw Object.assign(new Error('openRootDir: not a directory: ' + rootPath), { code: 'ENOTDIR' });
   }
-  return { __safeRoot: real, close: async () => {} };
+  if (rootHandleMode() === 'object') {
+    return { __safeRoot: real, close: async () => {} };
+  }
+  const c = fs.constants;
+  let fd;
+  try {
+    fd = await fdCall(fs.open, real, c.O_RDONLY | c.O_DIRECTORY);
+  } catch (e) {
+    // A write+search-only root (0733) cannot be opened for reading; O_PATH
+    // still pins it and supports fstat, which is all the bundle does with it.
+    if (!e || e.code !== 'EACCES') throw e;
+    fd = await fdCall(fs.open, real, O_PATH | c.O_DIRECTORY);
+  }
+  return fd;
 }
 
 const PROC_FD = '/proc/self/fd/';
@@ -315,7 +376,7 @@ async function inheritReplacedMode(base, fromPath, toPath) {
   }
 }
 
-async function renameBeneath(root, fromSegments, toSegments) {
+async function renameBeneath(root, fromSegments, toSegments, fileOnly) {
   const base = rootPathOf(root);
   const from = resolveBeneath(root, fromSegments);
   const to = resolveBeneath(root, toSegments);
@@ -329,6 +390,12 @@ async function renameBeneath(root, fromSegments, toSegments) {
   }
   return inPinnedParent(base, from, (fromP) =>
     inPinnedParent(base, to, async (toP) => {
+      if (fileOnly === true) {
+        // 19.x: renameBeneath(root, from, to, fileOnly). The bundle maps
+        // EFTYPE to "not a file" for a directory source.
+        const st = await fs.promises.lstat(fromP);
+        if (st.isDirectory()) throw codeErr('EFTYPE', 'not a file', 'rename', from);
+      }
       await inheritReplacedMode(base, fromP, toP);
       return fs.promises.rename(fromP, toP);
     }));
@@ -424,6 +491,205 @@ async function openBeneath(root, segments, flags, mode) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 19.x additions. The bundle reads error codes from a "CODE: " message prefix
+// (or .code), and treats ELOOP / ENOTDIR / EXDEV as "escapes the root".
+// ---------------------------------------------------------------------------
+
+function codeErr(code, msg, syscall, p) {
+  return Object.assign(new Error(code + ': ' + msg + (syscall ? ', ' + syscall : '') + (p ? " '" + p + "'" : '')),
+    { code, syscall, path: p });
+}
+
+// The shape the bundle's stat wrapper (TLe) reads: plain numbers, with each
+// time split into whole seconds and nanoseconds.
+function statRecord(st) {
+  const sec = (ns) => Number(ns / 1000000000n);
+  const nsec = (ns) => Number(ns % 1000000000n);
+  return {
+    dev: Number(st.dev), ino: Number(st.ino), mode: Number(st.mode), nlink: Number(st.nlink),
+    uid: Number(st.uid), gid: Number(st.gid), rdev: Number(st.rdev), size: Number(st.size),
+    blksize: Number(st.blksize), blocks: Number(st.blocks),
+    atimeSec: sec(st.atimeNs), atimeNsec: nsec(st.atimeNs),
+    mtimeSec: sec(st.mtimeNs), mtimeNsec: nsec(st.mtimeNs),
+    ctimeSec: sec(st.ctimeNs), ctimeNsec: nsec(st.ctimeNs),
+    birthtimeSec: sec(st.birthtimeNs), birthtimeNsec: nsec(st.birthtimeNs),
+  };
+}
+
+// lstat of the final component (never followed), anchored like every other op.
+async function lstatBeneath(root, segments) {
+  const base = rootPathOf(root);
+  const target = resolveBeneath(root, segments, true);
+  if (target === base) {
+    const dir = await openDirBeneath(base, base);
+    try { return statRecord(await fdCall(fs.fstat, dir.fd, { bigint: true })); }
+    finally { closeQuietly(dir.fd); }
+  }
+  return inPinnedParent(base, target, async (p) => statRecord(await fs.promises.lstat(p, { bigint: true })));
+}
+
+// stat, following a final-component symlink only while it stays in the root
+// (RESOLVE_BENEATH semantics). The target is opened O_PATH and checked by fd,
+// so the answer describes a file that is beneath the root.
+async function statBeneath(root, segments) {
+  const base = rootPathOf(root);
+  const target = resolveBeneath(root, segments);
+  const real = await fs.promises.realpath(target);
+  if (!isWithin(base, real)) throw codeErr('EXDEV', 'path escapes root', 'stat', target);
+  const fd = await fdCall(fs.open, real, O_PATH | fs.constants.O_NOFOLLOW);
+  try {
+    await assertFdBeneath(base, fd);
+    return statRecord(await fdCall(fs.fstat, fd, { bigint: true }));
+  } finally {
+    closeQuietly(fd);
+  }
+}
+
+// Open the final component itself (O_PATH | O_NOFOLLOW: a symlink is opened
+// as the link, never followed) and report whether it is a link. The caller
+// fstat()s the fd and closes it.
+async function statHandleBeneath(root, segments) {
+  const base = rootPathOf(root);
+  const target = resolveBeneath(root, segments, true);
+  const open = async (p) => {
+    const fd = await fdCall(fs.open, p, O_PATH | fs.constants.O_NOFOLLOW);
+    try {
+      const st = await fdCall(fs.fstat, fd);
+      await assertFdBeneath(base, fd);
+      return { fd, isSymbolicLink: st.isSymbolicLink() };
+    } catch (e) {
+      closeQuietly(fd);
+      throw e;
+    }
+  };
+  if (target === base) return open(base);
+  return inPinnedParent(base, target, (p) => open(p), (r) => r && closeQuietly(r.fd));
+}
+
+// List a directory beneath the root through a pinned fd. Names that are not
+// valid UTF-8 also carry rawName (the bytes), as the native module does.
+// maxEntries caps the result and sets truncated.
+async function readdirBeneath(root, segments, maxEntries) {
+  const base = rootPathOf(root);
+  const segs = Array.isArray(segments) ? segments : [segments];
+  const target = segs.length === 0 ? base : resolveBeneath(root, segs);
+  const dir = await openDirBeneath(base, target);
+  try {
+    const dirents = await fs.promises.readdir(PROC_FD + dir.fd, { withFileTypes: true, encoding: 'buffer' });
+    await assertFdBeneath(base, dir.fd);
+    const cap = typeof maxEntries === 'number' && maxEntries >= 0 ? maxEntries : Infinity;
+    const entries = [];
+    for (const d of dirents) {
+      if (entries.length >= cap) break;
+      const raw = d.name;
+      const name = raw.toString('utf8');
+      const entry = {
+        name,
+        isFile: d.isFile(),
+        isDirectory: d.isDirectory(),
+        isSymbolicLink: d.isSymbolicLink(),
+      };
+      if (!Buffer.from(name, 'utf8').equals(raw)) entry.rawName = raw;
+      entries.push(entry);
+    }
+    return { entries, truncated: dirents.length > entries.length };
+  } finally {
+    closeQuietly(dir.fd);
+  }
+}
+
+// The third argument the 19.x bundle passes (a boolean on its recursive-delete
+// path) has no observable effect we can infer; it is accepted and ignored.
+async function rmdirBeneath(root, segments, _flag) {
+  const base = rootPathOf(root);
+  const target = resolveBeneath(root, segments);
+  if (target === base) throw denied('safe-fs: cannot remove the root itself');
+  return inPinnedParent(base, target, (p) => fs.promises.rmdir(p));
+}
+
+async function linkBeneath(root, fromSegments, toSegments) {
+  const base = rootPathOf(root);
+  const from = resolveBeneath(root, fromSegments);
+  const to = resolveBeneath(root, toSegments);
+  if (from === base || to === base) throw denied('safe-fs: cannot link the root itself');
+  // link(2) does not follow a final-component symlink on Linux: it links the
+  // link, so nothing outside the root gains a name inside it.
+  return inPinnedParent(base, from, (fromP) =>
+    inPinnedParent(base, to, (toP) => fs.promises.link(fromP, toP)));
+}
+
+// Rename that never replaces an existing destination (RENAME_NOREPLACE).
+// Node has no renameat2, so a non-directory moves by link() + unlink(), which
+// is atomic about the "free name" part: link fails EEXIST if the name is taken.
+// A directory cannot be hard-linked; it is checked then renamed, which leaves a
+// small window in which a racing creator's entry could be replaced.
+async function renameBeneathOntoFreeName(root, fromSegments, toSegments) {
+  const base = rootPathOf(root);
+  const from = resolveBeneath(root, fromSegments);
+  const to = resolveBeneath(root, toSegments);
+  if (from === base || to === base) throw denied('safe-fs: cannot rename the root itself');
+  return inPinnedParent(base, from, (fromP) =>
+    inPinnedParent(base, to, async (toP) => {
+      const st = await fs.promises.lstat(fromP);
+      if (!st.isDirectory()) {
+        await fs.promises.link(fromP, toP);
+        try {
+          await fs.promises.unlink(fromP);
+        } catch (e) {
+          await fs.promises.unlink(toP).catch(() => {});
+          throw e;
+        }
+        return;
+      }
+      try {
+        await fs.promises.lstat(toP);
+        throw codeErr('EEXIST', 'file already exists', 'rename', to);
+      } catch (e) {
+        if (!e || e.code !== 'ENOENT') throw e;
+      }
+      return fs.promises.rename(fromP, toP);
+    }));
+}
+
+// Prove that `segments` still names the regular file open on `fd`, with no
+// other names. Mirrors the bundle's own fallback (used on Windows): every
+// failure is EMLINK with a reason the caller turns into its user-facing text.
+async function verifyLeafBeneath(root, segments, fd) {
+  const mlink = (why) => Object.assign(new Error('EMLINK: ' + why), { code: 'EMLINK' });
+  const handle = await fdCall(fs.fstat, fd, { bigint: true });
+  if (!handle.isFile() || handle.nlink === 0n) return;
+  if (handle.nlink > 1n) throw mlink('handle-links:' + handle.nlink);
+  const stillLinked = async (why) => {
+    if ((await fdCall(fs.fstat, fd, { bigint: true })).nlink !== 0n) throw mlink(why);
+  };
+  let named;
+  try {
+    named = await statHandleBeneath(root, segments);
+  } catch (e) {
+    if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) return stillLinked('name-gone');
+    throw e;
+  }
+  let st;
+  try {
+    st = await fdCall(fs.fstat, named.fd, { bigint: true });
+  } finally {
+    closeQuietly(named.fd);
+  }
+  if (named.isSymbolicLink || !st.isFile()) return stillLinked('name-not-regular');
+  if (handle.dev !== st.dev || handle.ino !== st.ino) return stillLinked('name-other');
+  if (st.nlink !== 1n) return stillLinked(st.nlink === 0n ? 'name-gone' : 'name-links:' + st.nlink);
+}
+
+// Remove one entry of a root, recursively. The entry's parent is pinned; the
+// walk below it is fs.rm's own (it never follows symlinks, it removes them).
+async function removeTreeAt(root, name) {
+  const base = rootPathOf(root);
+  const target = resolveBeneath(root, [name], true);
+  if (target === base) throw denied('safe-fs: cannot remove the root itself');
+  return inPinnedParent(base, target, (p) => fs.promises.rm(p, { recursive: true, force: true }));
+}
+
 module.exports = {
   resolveBeneath,
   openRootDir,
@@ -431,4 +697,14 @@ module.exports = {
   unlinkBeneath,
   renameBeneath,
   openBeneath,
+  lstatBeneath,
+  statBeneath,
+  statHandleBeneath,
+  readdirBeneath,
+  rmdirBeneath,
+  linkBeneath,
+  renameBeneathOntoFreeName,
+  verifyLeafBeneath,
+  removeTreeAt,
+  setRootHandleMode,
 };

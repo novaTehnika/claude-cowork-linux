@@ -1795,6 +1795,21 @@ Module.prototype.require = function(id) {
       console.log('[Frame Fix] setAsDefaultProtocolClient patched (no-op on Linux)');
     }
 
+    // app.isActive() is macOS-only (NSApplication.isActive). 19.x calls it
+    // unguarded for sheets, notification clicks and relaunch restore. The
+    // nearest Linux meaning: one of our windows has focus.
+    if (_app && typeof _app.isActive !== 'function') {
+      _app.isActive = function() {
+        try {
+          const { BrowserWindow: _BW } = require('electron');
+          return !!(_BW && _BW.getFocusedWindow && _BW.getFocusedWindow());
+        } catch (_) {
+          return false;
+        }
+      };
+      console.log('[Frame Fix] app.isActive shimmed (focused-window check)');
+    }
+
     // Patch BrowserWindow to stub macOS-only methods and handle close events
     // The asar's close handler does `if (isMac()) return;` which swallows
     // close events since we spoof darwin. We prepend a listener that forces

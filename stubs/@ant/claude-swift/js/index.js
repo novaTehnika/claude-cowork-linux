@@ -1157,6 +1157,10 @@ class SwiftAddonStub extends EventEmitter {
         trace('vm.isSupported() called');
         return true;
       },
+      // 19.x asks before starting the VM and expects the macOS answer string;
+      // anything but "supported" makes it skip the start. Consistent with
+      // isSupported() above: the VM is emulated on Linux.
+      isVirtualizationSupported: () => 'supported',
       isGuestConnected: (() => {
         let _lastLog = 0;
         return () => {
