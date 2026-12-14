@@ -248,6 +248,11 @@ const nativeStub = {
   setMacPanelFolderLook: (_on) => false,
   readyMacFilePanel: () => false,
   freeMacWindowBuffers: (_handle) => {},
+  // Frontmost app ({ bundleId, appName }) for the pop-up watcher that notices
+  // macOS system dialogs mid-session, and for computer-use. Wayland gives an
+  // app no reliable view of which app is in front; null = unknown, which the
+  // watcher reads as "no system pop-up" and computer-use already tolerates.
+  getFrontmostAppInfo: () => null,
 };
 
 // ============================================================
